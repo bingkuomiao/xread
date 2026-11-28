@@ -31,7 +31,8 @@ export default defineConfig({
           text: '部署',
           items: [
             { text: 'Docker部署', link: '/guide/docker' },
-            { text: '手动部署', link: '/guide/manual-deploy' }
+            { text: '手动部署', link: '/guide/manual-deploy' },
+            { text: 'ffmpeg 二进制来源', link: '/guide/ffmpeg-binaries' }
           ]
         }
       ],

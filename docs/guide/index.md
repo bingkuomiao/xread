@@ -38,5 +38,6 @@ Reader-Rust 是一个用 Rust 实现的书源阅读服务器。它提供了书�
 ## 下一步
 
 - [快速开始](./quickstart) - 运行你的第一个 Reader 服务器
+- [内置 ffmpeg 二进制来源](./ffmpeg-binaries) - 视频下载与 AVIF/HEIC 转码依赖的 ffmpeg 从哪来
 - [API 文档](../api/) - 查看完整的 API 接口
 - [书源开发](../book-source/) - 学习如何编写自定义书源
