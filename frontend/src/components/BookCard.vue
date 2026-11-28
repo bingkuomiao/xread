@@ -34,6 +34,9 @@
         {{ unreadCount > 99 ? '99+' : unreadCount }}
       </div>
 
+      <!-- Never-opened badge：已加入书架但从未打开阅读（封面右下角） -->
+      <div v-if="isNeverOpened && !editMode" class="never-opened-badge">未读</div>
+
       <!-- Selection overlay -->
       <div v-if="editMode" class="selection-overlay">
         <div class="checkbox" :class="{ checked: selected }">
@@ -122,6 +125,8 @@
 import { computed, ref, watch } from 'vue'
 import { getCoverUrl } from '../api/bookshelf'
 import { isLocalBook } from '../utils/localBook'
+import { canShowAiEntry } from '../utils/aiEntryVisibility'
+import { useAppStore } from '../stores/app'
 import { useBookshelfStore } from '../stores/bookshelf'
 import type { Book, SearchBook } from '../types'
 
@@ -144,6 +149,7 @@ const emit = defineEmits<{
 }>()
 
 const shelfStore = useBookshelfStore()
+const appStore = useAppStore()
 
 const groupName = computed(() => {
   if (props.isSearch) return ''
@@ -192,6 +198,17 @@ const unreadCount = computed(() => {
   return Math.max(0, b.totalChapterNum - 1 - b.durChapterIndex)
 })
 
+/**
+ * 从未打开阅读：加入书架后 durChapterTime 为空，首次打开阅读时由阅读器写入时间戳并同步后端。
+ * 仅书架内书籍显示（搜索结果卡片 isSearch 时 durChapterTime 恒为空，需排除）。
+ */
+const isNeverOpened = computed(() => {
+  if (props.isSearch) return false
+  const b = props.book as Book
+  const t = b.durChapterTime
+  return t === undefined || t === null || t === 0
+})
+
 const browserCachedCount = computed(() => isLocalBook(asBook.value) ? 0 : Math.max(0, asBook.value.browserCachedChapterCount || 0))
 const serverCachedCount = computed(() => isLocalBook(asBook.value) ? 0 : Math.max(0, asBook.value.cachedChapterCount || 0))
 const isLocalBookEntry = computed(() => !props.isSearch && isLocalBook(asBook.value))
@@ -217,11 +234,18 @@ const sourceGroup = computed(() => {
   if (!props.isSearch) return ''
   return asSearchBook.value.originGroup || ''
 })
-const showAiEntry = computed(() => {
-  if (props.isSearch || props.editMode) return false
-  const currentBook = props.book as Book
-  return currentBook.recentKind !== 'rss'
-})
+// AI 入口仅对获得「AI模型」授权的账号显示；无密码模式所有人可用。
+// 规则抽为纯函数 aiEntryVisibility，详见其注释与单测。
+const showAiEntry = computed(() =>
+  canShowAiEntry({
+    isSearch: !!props.isSearch,
+    editMode: !!props.editMode,
+    recentKind: (props.book as Book).recentKind,
+    authReady: appStore.userInfoLoaded,
+    isSecureMode: appStore.isSecureMode,
+    enableAiModel: !!appStore.userInfo?.enableAiModel,
+  }),
+)
 
 interface KindChip {
   text: string
@@ -387,6 +411,11 @@ const bookIntro = computed(() => {
   color: var(--color-text-tertiary);
 }
 
+/* 两个封面角标统一风格（第一版灰底玻璃质感 + 主题色文字）：
+   - 背景深灰半透明 + 模糊，不抢封面画面；
+   - 文字用主题亮色（--color-primary-light），随主题切换，加轻阴影保证在深底上清晰；
+   - 均紧贴封面边缘（0 间距），外侧圆角由 .card-cover 的 overflow:hidden 裁成封面圆角，
+     只保留内侧一个圆角，视觉上与封面轮廓完全对齐。 */
 .unread-badge {
   position: absolute;
   top: 8px;
@@ -402,6 +431,28 @@ const bookIntro = computed(() => {
   line-height: 15px;
   box-shadow: 0 6px 14px color-mix(in srgb, var(--color-primary) 28%, transparent);
   z-index: 1;
+}
+
+.never-opened-badge {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  background: rgba(12, 14, 18, 0.66);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  color: var(--color-primary-light, var(--color-primary));
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.55);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.5px;
+  padding: 2px 7px;
+  border-radius: var(--radius-full);
+  min-width: 18px;
+  text-align: center;
+  line-height: 15px;
+  box-shadow: 0 6px 14px rgba(0, 0, 0, 0.28);
+  z-index: 1;
+  pointer-events: none;
 }
 
 .card-delete-btn {
