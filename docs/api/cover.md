@@ -32,7 +32,7 @@ GET /reader3/cover?path=https%3A%2F%2Fimg.example.com%2Fcover.jpg&accessToken=xx
 - 未命中则代下载，带 `User-Agent` / `Referer` 绕过防盗链；番茄图床失效时自动降级公共 CDN；
 - 按**文件魔数**识别真实 content-type（兼容 AVIF/JPEG 与无扩展名 URL）；
 - **AVIF/HEIC 兼容转码**（v1.0.48+8 起）：若真实字节是 AVIF/HEIC（如 `qbnovel.qq.com` 部分封面返回 `image/avif`），后端用内置 ffmpeg 转成 **JPEG** 再返回（响应 `Content-Type: image/jpeg`），并把 JPEG 回写缓存，后续命中零开销。这解决了 KOReader / PW3 等**无 libavif 的客户端无法解码、只能长期占位**的问题。转码失败时降级返回原字节，不影响可用性；
-- 响应头 `Cache-Control: 86400`。
+- 响应头 `Cache-Control: 86400`（远程封面 public 命名空间；本地 EPUB 内嵌封面为 `private, max-age=3600`）。
 
 > **Content-Type 透传规则**：`Content-Type` 始终以**真实字节**为准（魔数识别），不是照抄上游响应头——部分站点声明与实际内容不符（如声明 `image/png` 实际是 AVIF）。非 AVIF/HEIC 图片原样透传其真实类型；仅 AVIF/HEIC 会被转成 `image/jpeg`。
 

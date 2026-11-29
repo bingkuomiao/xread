@@ -1,3 +1,9 @@
+import {
+  fetchUiThemePreference,
+  saveUiThemePreference,
+  clearUiThemePreference,
+} from '../api/user'
+
 export interface CustomUiThemeConfig {
   blur: number // 背景模糊度 (px)
   opacity: number // 透明度 (%) 100 = 完全不透明
@@ -211,4 +217,61 @@ export function resetCustomUiTheme() {
     // ignore
   }
   applyCustomUiTheme({ ...defaultUiThemeConfig })
+}
+
+// ─── 账号级同步 ───
+// localStorage 仍作为离线缓存与首屏即时生效的来源；服务端 userConfig 负责跟随账号。
+// 同步函数放在本模块而非 api/user.ts：api/user.ts 只以 type 方式引用本模块的类型，
+// type-only import 在编译期擦除，不会形成运行时循环依赖。
+
+/** 本会话用户是否已主动改过界面定制：改过后不再用服务端值覆盖，避免抢走本地操作。 */
+let locallyEditedThisSession = false
+
+/**
+ * 登录后从服务端拉取界面定制，覆盖本地缓存并立即应用。
+ * - 服务端有配置：覆盖 localStorage + 应用（账号数据优先，跨设备/备份恢复后跟随）。
+ * - 服务端无配置（首次使用）：把本地当前配置上行到服务端，作为初始绑定。
+ * - 本会话用户已主动改过：跳过覆盖，仅把本地值上行，避免覆盖用户操作。
+ * 未登录 / 网络异常时静默，不影响本地显示。
+ */
+export async function syncUiThemeFromServer(): Promise<void> {
+  const remote = await fetchUiThemePreference()
+  if (remote) {
+    if (!locallyEditedThisSession) {
+      // 清洗：只接受已知字段并与默认值合并，避免旧版本/脏数据污染本地配置。
+      const remoteRecord = remote as unknown as Record<string, unknown>
+      const mergedRecord: Record<string, unknown> = { ...defaultUiThemeConfig }
+      for (const key of Object.keys(defaultUiThemeConfig) as Array<keyof CustomUiThemeConfig>) {
+        const value = remoteRecord[key]
+        if (value !== undefined && typeof value === typeof defaultUiThemeConfig[key]) {
+          mergedRecord[key] = value
+        }
+      }
+      saveCustomUiTheme(mergedRecord as unknown as CustomUiThemeConfig)
+    }
+    return
+  }
+  // 云端没有配置：把本地定制上行，作为该账号的初始值（首次迁移）。
+  if (!locallyEditedThisSession) {
+    await saveUiThemePreference(loadCustomUiTheme())
+  }
+}
+
+/** 设置面板改动时调用：写本地 + 应用 + 上行服务端（服务端失败不影响本地）。 */
+export function saveUiThemeEverywhere(config: CustomUiThemeConfig) {
+  locallyEditedThisSession = true
+  saveCustomUiTheme(config)
+  void saveUiThemePreference(config)
+}
+
+/** 恢复默认：清本地 + 应用 + 清服务端（其他设备下次同步回默认）。 */
+export function resetUiThemeEverywhere() {
+  locallyEditedThisSession = true
+  resetCustomUiTheme()
+  void clearUiThemePreference()
+}
+
+/** 退出登录 / 切换账号时重置会话编辑标记，让新账号能正常拉取自己的配置。 */
+export function resetUiThemeSessionMark() {
+  locallyEditedThisSession = false
 }

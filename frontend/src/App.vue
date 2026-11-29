@@ -32,21 +32,30 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useAppStore } from './stores/app'
 import AppTopBar from './components/AppTopBar.vue'
 import AppBottomNav from './components/AppBottomNav.vue'
-import SettingsDrawer from './components/SettingsDrawer.vue'
-import LoginModal from './components/LoginModal.vue'
-import SourceManager from './components/SourceManager.vue'
-import UserManager from './components/UserManager.vue'
-import WebdavManager from './components/WebdavManager.vue'
-import GroupManagerModal from './components/bookshelf/GroupManagerModal.vue'
-import SearchManageDialog from './components/SearchManageDialog.vue'
-import ExploreManageDialog from './components/ExploreManageDialog.vue'
-import SourceCompatibilityDialog from './components/SourceCompatibilityDialog.vue'
-import { applyCustomUiTheme, loadCustomUiTheme } from './utils/themeCustom'
+
+// 弹窗/抽屉类组件仅在使用时渲染，改为异步组件从首屏主包拆出，降低首屏 JS 体积。
+// 它们由 v-model 控制显隐、常驻挂载：拆包后浏览器可并行加载并独立缓存，
+// 不再把全部弹窗代码打进 index 主 chunk 阻塞首屏解析。
+const SettingsDrawer = defineAsyncComponent(() => import('./components/SettingsDrawer.vue'))
+const LoginModal = defineAsyncComponent(() => import('./components/LoginModal.vue'))
+const SourceManager = defineAsyncComponent(() => import('./components/SourceManager.vue'))
+const UserManager = defineAsyncComponent(() => import('./components/UserManager.vue'))
+const WebdavManager = defineAsyncComponent(() => import('./components/WebdavManager.vue'))
+const GroupManagerModal = defineAsyncComponent(() => import('./components/bookshelf/GroupManagerModal.vue'))
+const SearchManageDialog = defineAsyncComponent(() => import('./components/SearchManageDialog.vue'))
+const ExploreManageDialog = defineAsyncComponent(() => import('./components/ExploreManageDialog.vue'))
+const SourceCompatibilityDialog = defineAsyncComponent(() => import('./components/SourceCompatibilityDialog.vue'))
+import {
+  applyCustomUiTheme,
+  loadCustomUiTheme,
+  syncUiThemeFromServer,
+  resetUiThemeSessionMark,
+} from './utils/themeCustom'
 
 const route = useRoute()
 const appStore = useAppStore()
@@ -55,9 +64,25 @@ const showHeader = computed(() => route.name !== 'reader')
 const showBottomNav = computed(() => route.name !== 'reader')
 
 onMounted(() => {
+  // 首屏先用本地缓存即时渲染，避免等待网络期间样式闪烁。
   applyCustomUiTheme(loadCustomUiTheme())
   appStore.fetchUserInfo()
 })
+
+// 登录状态上升沿触发界面定制同步（覆盖冷启动已登录、登录弹窗、need-login、切换账号）：
+// - 登录后从服务端拉取覆盖本地，让定制跟随账号；
+// - 退出登录清空会话编辑标记，保证下次登录能正常拉取新账号的配置。
+// isLoggedIn 初始为 false，冷启动 fetchUserInfo 置为 true 时即触发，无需额外监听 userInfoLoaded。
+watch(
+  () => appStore.isLoggedIn,
+  (loggedIn, wasLoggedIn) => {
+    if (loggedIn && !wasLoggedIn) {
+      void syncUiThemeFromServer()
+    } else if (!loggedIn) {
+      resetUiThemeSessionMark()
+    }
+  },
+)
 
 async function handleNeedLogin() {
   await appStore.fetchUserInfo()

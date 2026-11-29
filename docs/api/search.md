@@ -14,7 +14,7 @@ GET /reader3/searchBook
 响应:
 ```json
 {
-  "success": true,
+  "isSuccess": true,
   "data": [
     {
       "name": "书名",
@@ -28,7 +28,7 @@ GET /reader3/searchBook
       "sourceName": "书源名称"
     }
   ],
-  "errorMsg": null
+  "errorMsg": ""
 }
 ```
 
@@ -44,7 +44,7 @@ GET /reader3/getBookInfo
 响应:
 ```json
 {
-  "success": true,
+  "isSuccess": true,
   "data": {
     "name": "书名",
     "author": "作者",
@@ -55,7 +55,7 @@ GET /reader3/getBookInfo
     "lastChapter": "最新章节",
     "tocUrl": "目录页URL"
   },
-  "errorMsg": null
+  "errorMsg": ""
 }
 ```
 
@@ -71,7 +71,7 @@ GET /reader3/getChapterList
 响应:
 ```json
 {
-  "success": true,
+  "isSuccess": true,
   "data": [
     {
       "title": "第一章 xxx",
@@ -79,6 +79,6 @@ GET /reader3/getChapterList
       "index": 0
     }
   ],
-  "errorMsg": null
+  "errorMsg": ""
 }
 ```

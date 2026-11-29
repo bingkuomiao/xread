@@ -31,12 +31,12 @@ POST /reader3/login
 响应:
 ```json
 {
-  "success": true,
+  "isSuccess": true,
   "data": {
     "token": "jwt-token-string",
     "username": "用户名"
   },
-  "errorMsg": null
+  "errorMsg": ""
 }
 ```
 
@@ -74,14 +74,14 @@ GET /reader3/getUserConfig
 响应:
 ```json
 {
-  "success": true,
+  "isSuccess": true,
   "data": {
     "theme": "light",
     "fontSize": 16,
     "lineHeight": 1.5,
     "readConfig": { ... }
   },
-  "errorMsg": null
+  "errorMsg": ""
 }
 ```
 

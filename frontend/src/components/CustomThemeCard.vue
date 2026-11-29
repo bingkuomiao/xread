@@ -160,8 +160,8 @@ import { reactive, ref, watch } from 'vue'
 import {
   defaultUiThemeConfig,
   loadCustomUiTheme,
-  resetCustomUiTheme,
-  saveCustomUiTheme,
+  resetUiThemeEverywhere,
+  saveUiThemeEverywhere,
   PRIMARY_COLOR_PRESETS,
   type CustomUiThemeConfig,
 } from '../utils/themeCustom'
@@ -185,7 +185,7 @@ watch(
 )
 
 function handleChange() {
-  saveCustomUiTheme({ ...config })
+  saveUiThemeEverywhere({ ...config })
 }
 
 function toggleColor() {
@@ -245,7 +245,7 @@ function handleFileChange(event: Event) {
 
 function handleReset() {
   Object.assign(config, { ...defaultUiThemeConfig })
-  resetCustomUiTheme()
+  resetUiThemeEverywhere()
 }
 </script>
 

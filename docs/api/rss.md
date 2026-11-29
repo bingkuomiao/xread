@@ -9,7 +9,7 @@ GET /reader3/getRssSources
 响应:
 ```json
 {
-  "success": true,
+  "isSuccess": true,
   "data": [
     {
       "sourceUrl": "https://example.com/feed.xml",
@@ -17,7 +17,7 @@ GET /reader3/getRssSources
       "enabled": true
     }
   ],
-  "errorMsg": null
+  "errorMsg": ""
 }
 ```
 
@@ -62,7 +62,7 @@ GET /reader3/getRssContent
 响应:
 ```json
 {
-  "success": true,
+  "isSuccess": true,
   "data": [
     {
       "title": "文章标题",
@@ -71,6 +71,6 @@ GET /reader3/getRssContent
       "pubDate": "2024-01-01"
     }
   ],
-  "errorMsg": null
+  "errorMsg": ""
 }
 ```

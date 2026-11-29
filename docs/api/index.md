@@ -14,9 +14,9 @@ http://localhost:7777/reader3
 
 ```json
 {
-  "success": true,
+  "isSuccess": true,
   "data": { ... },
-  "errorMsg": null
+  "errorMsg": ""
 }
 ```
 
@@ -24,7 +24,7 @@ http://localhost:7777/reader3
 
 ```json
 {
-  "success": false,
+  "isSuccess": false,
   "data": null,
   "errorMsg": "错误信息"
 }

@@ -24,9 +24,9 @@
 
 ```json
 {
-  "success": true,
+  "isSuccess": true,
   "data": { ... },
-  "errorMsg": null
+  "errorMsg": ""
 }
 ```
 
@@ -34,13 +34,13 @@
 
 ```json
 {
-  "success": false,
+  "isSuccess": false,
   "data": null,
   "errorMsg": "错误信息"
 }
 ```
 
-> 前端务必先判断 `success`，再读 `data`；`errorMsg` 可能为空。
+> 前端务必先判断 `isSuccess`，再读 `data`；成功时 `errorMsg` 为空串 `""`。
 
 ### 1.2 HTTP 方法
 
@@ -113,7 +113,7 @@ Authorization: Bearer <token>
 // POST /reader3/login
 { "username": "用户名", "password": "密码" }
 // →
-{ "success": true, "data": { "token": "jwt-string", "username": "用户名" }, "errorMsg": null }
+{ "isSuccess": true, "data": { "token": "jwt-string", "username": "用户名" }, "errorMsg": "" }
 ```
 
 ### 3.2 书源管理（book-source.md）
@@ -149,7 +149,7 @@ Authorization: Bearer <token>
 | `/reader3/searchBookMulti` | GET | 多源搜索 |
 | `/reader3/searchBookMultiSSE` | GET | 多源搜索 SSE（边搜边返回） |
 | `/reader3/exploreBook` | GET | 发现/分类列表 |
-| `/reader3/getExploreKinds` | GET | 发现分类 |
+| `/reader3/getExploreKinds` | POST | 发现分类 |
 | `/reader3/getBookInfo` | GET | 书籍详情（`url`） |
 | `/reader3/getChapterList` | GET | 目录（`url`=目录页或书 URL，返回章节数组含 `title/url/index`） |
 
@@ -198,10 +198,10 @@ Authorization: Bearer <token>
 | `/reader3/uploadTxtBook` | POST | 导入本地 TXT |
 | `/reader3/uploadEpubBook` | POST | 导入本地 EPUB |
 | `/reader3/importLocalBooks` | POST | 批量导入 |
-| `/reader3/exportLocalBook(s)` | GET/POST | 导出本地书 |
+| `/reader3/exportLocalBook(s)` | POST | 导出本地书 |
 | `/reader3/uploadFile` | POST | 通用文件上传 |
 | `/reader3/deleteFile` | POST | 删除文件 |
-| `/reader3/readSourceFile` | GET | 读取书源文件 |
+| `/reader3/readSourceFile` | POST | 读取书源文件 |
 | `/reader3/readRemoteSourceFile` / `readRemoteRssSourceFile` | GET | 读取远程文件 |
 | `/reader3/getTxtTocRules` | GET | TXT 目录识别规则 |
 
@@ -266,7 +266,8 @@ Authorization: Bearer <token>
 ```jsonc
 // 推荐：显式传 bookUrl，稳定命中缓存
 { "chapterUrl": "https://.../ch1.html", "bookUrl": "https://.../book.html", "refresh": 0 }
-// → { "success": true, "data": { "title": "第一章", "content": "...", "nextUrl": "...", "prevUrl": "..." }, "errorMsg": null }
+// → { "isSuccess": true, "data": "第一章正文内容...\n段落二...", "errorMsg": "" }
+// 注意：data 是正文字符串本身，不是对象；标题/上下章地址请从章节列表接口获取
 ```
 
 > **缓存 key 规则（v214 起）**：正文缓存 key = `md5(book_url)`。`bookUrl` 取值优先级：
@@ -308,11 +309,15 @@ GET /reader3/cover?path=<来源>&accessToken=<token>&secureKey=<key>
 ### 4.4 阅读进度
 
 ```
-GET /reader3/getReadProgress?bookUrl=...   （部分实现经 getShelfBook 返回 durChapterIndex/durChapterTitle）
-POST /reader3/saveBookProgress  { bookUrl, chapterUrl, chapterTitle, readProgress }
+读取：POST /reader3/getShelfBook  { url }  → data.durChapterIndex / durChapterTitle / durChapterTime
+保存：POST /reader3/saveBookProgress  { bookUrl, index, position? }   （需登录）
 ```
 
-书架书籍对象含 `durChapterIndex` / `durChapterTitle` / `totalChapterNum`，前端据此定位续读章节。
+- **读取进度**：后端没有 `getReadProgress` 接口；进度随书籍信息由 `getShelfBook` 返回。
+- **保存进度**：`saveBookProgress` 的必填字段是 `index`（章节序号）与 `bookUrl`，可选 `position`（章内滚动位置）；不是 `chapterUrl/chapterTitle/readProgress`。
+- 书架书籍对象含 `durChapterIndex` / `durChapterTitle` / `totalChapterNum`，前端据此定位续读章节。
+
+> 旧文档中的 `getReadProgress` / `saveReadProgress` / `cacheBookContent` 均为**幽灵接口**（后端未注册），调用必得 404，请勿使用。
 
 ---
 
@@ -332,6 +337,7 @@ POST /reader3/saveBookProgress  { bookUrl, chapterUrl, chapterTitle, readProgres
 
 | 版本 | 接口变动 | 说明 |
 |------|----------|------|
+| 文档勘误（2026-11-29） | 无接口变动，仅修正文档 | 统一响应字段名为 `isSuccess`/`errorMsg`（成功为空串）；删除 3 个未注册的幽灵接口（`cacheBookContent`/`getReadProgress`/`saveReadProgress`，改用 `cacheBookSSE`/`getShelfBook`/`saveBookProgress`）；订正 `getBookContent` 的 `data` 为正文字符串、`exportLocalBook(s)`/`readSourceFile`/`getExploreKinds` 仅 POST；补全 cover 缓存头（远程 86400 / 本地 3600） |
 | v1.0.48.214 | `getBookContent` 新增 `bookUrl` 参数 | GET+POST 均支持；缓存 key=md5(book_url)；取值优先级 显式 > 反查 > chapterUrl。已归档 chapter.md |
 | v1.0.48.213 及之前 | 封面统一接口 `cover` + `localEpubAsset` | 远程/本地内嵌封面收敛到一处；按魔数识别 content-type；已归档 cover.md（2026-11-27） |
 | v1.0.48.216 | 无接口变动 | 章节目录缓存 + 认证缓存，纯内部性能优化，请求/响应结构不变 |
@@ -346,7 +352,7 @@ POST /reader3/saveBookProgress  { bookUrl, chapterUrl, chapterTitle, readProgres
 
 ## 7. 对接检查清单
 
-- [ ] 统一按 `{success, data, errorMsg}` 解析响应，先判 `success`。
+- [ ] 统一按 `{isSuccess, data, errorMsg}` 解析响应，先判 `isSuccess`。
 - [ ] 登录后业务接口带 `Authorization: Bearer <token>`；资源类请求（封面/图片/SSE）鉴权走 query。
 - [ ] 获取正文时传 `bookUrl`（若已知），避免缓存未命中。
 - [ ] 封面用 `cover` 统一接口，按 `customCoverUrl || coverUrl` 取值，`<img>` 无法带 Header 时拼 query。

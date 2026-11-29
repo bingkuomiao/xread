@@ -9,7 +9,7 @@ GET /reader3/getBookSources
 响应:
 ```json
 {
-  "success": true,
+  "isSuccess": true,
   "data": [
     {
       "bookSourceUrl": "https://example.com",
@@ -20,7 +20,7 @@ GET /reader3/getBookSources
       "enabledExplore": true
     }
   ],
-  "errorMsg": null
+  "errorMsg": ""
 }
 ```
 
