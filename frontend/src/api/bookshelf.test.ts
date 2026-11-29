@@ -17,7 +17,13 @@ vi.mock('../utils/localCoverCache', () => ({
   setCachedCover: vi.fn(),
 }))
 
-import { enrichLocalBookMeta, getCoverUrl, saveLocalBookCover } from './bookshelf'
+import {
+  enrichLocalBookMeta,
+  getCoverUrl,
+  saveLocalBookCover,
+  exportLocalBooksData,
+  importLocalBooksData,
+} from './bookshelf'
 
 const baseBook = {
   bookUrl: 'local-txt:book',
@@ -90,6 +96,45 @@ describe('enrichLocalBookMeta 写回安全性（书架清空 bug 回归）', () 
     expect(searchMock).not.toHaveBeenCalled()
     expect(postMock).not.toHaveBeenCalled()
     expect(result.cover).toBe(false)
+  })
+})
+
+describe('本地书正文备份导出/导入（WebDAV 备份不丢正文回归）', () => {
+  beforeEach(() => {
+    postMock.mockReset()
+    getMock.mockReset()
+  })
+
+  it('导出：后端直接返回数组（data 即数组），应原样解析出全部条目，不再误读 data.books', async () => {
+    // http.ts 拦截器解包 ApiResponse 后 r.data 就是数组本身；
+    // 旧实现读 r.data.books 恒为 undefined → 回退 []，静默丢失全部本地书正文。
+    const payload = [
+      { bookUrl: 'local-txt:a', files: [{ path: 'a.txt', content: 'YWJj' }] },
+      { bookUrl: 'local-epub:b', files: [{ path: 'b.epub', content: 'ZGVm' }] },
+    ]
+    postMock.mockResolvedValue({ data: payload })
+
+    const result = await exportLocalBooksData(['local-txt:a', 'local-epub:b'])
+
+    expect(postMock).toHaveBeenCalledWith('/exportLocalBooks', {
+      bookUrls: ['local-txt:a', 'local-epub:b'],
+    })
+    expect(result).toEqual(payload)
+    expect(result).toHaveLength(2)
+  })
+
+  it('导出：后端异常返回对象（非数组）时安全回退空数组，不抛错', async () => {
+    postMock.mockResolvedValue({ data: { books: [] } })
+    await expect(exportLocalBooksData(['x'])).resolves.toEqual([])
+  })
+
+  it('导入：读取 data.imported 返回成功恢复书数', async () => {
+    postMock.mockResolvedValue({ data: { imported: 3 } })
+    const n = await importLocalBooksData([{ bookUrl: 'a', files: [] }])
+    expect(n).toBe(3)
+    expect(postMock).toHaveBeenCalledWith('/importLocalBooks', {
+      books: [{ bookUrl: 'a', files: [] }],
+    })
   })
 })
 

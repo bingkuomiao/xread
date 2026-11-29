@@ -81,26 +81,29 @@
       </div>
     </div>
 
-    <!-- Chapters List -->
-    <div v-show="activeTab === 'chapters'" class="list-container" ref="listRef">
+    <!-- Chapters List（固定行高虚拟滚动：仅渲染可见窗口） -->
+    <div v-show="activeTab === 'chapters'" class="list-container" ref="listRef" @scroll.passive="onCatalogScroll">
       <div v-if="store.chaptersLoading" class="loading">加载目录中...</div>
       <div v-else-if="filteredChapters.length === 0" class="empty">未找到匹配的章节</div>
-      <div
-        v-else
-        v-for="chapter in filteredChapters"
-        :key="chapter.index"
-        class="list-item"
-        :class="{ active: chapter.index === store.currentIndex, read: store.isChapterRead(chapter.index) }"
-        @click="goToChapter(chapter.index)"
-      >
-        <span class="item-index">{{ chapter.index + 1 }}</span>
-        <span class="item-title">{{ chapter.title }}</span>
-        <div class="item-status">
-          <span v-if="chapter.index === store.currentIndex" class="status-badge current">当前</span>
-          <span v-else-if="store.isChapterRead(chapter.index)" class="status-badge read">已读</span>
-          <span v-if="isChapterCached(chapter.url)" class="status-badge cached">已缓存</span>
+      <template v-else>
+        <div class="catalog-virtual-spacer" :style="{ height: `${catalogPadTop}px` }"></div>
+        <div
+          v-for="chapter in visibleChapters.items"
+          :key="chapter.index"
+          class="list-item catalog-chapter-item"
+          :class="{ active: chapter.index === store.currentIndex, read: store.isChapterRead(chapter.index) }"
+          @click="goToChapter(chapter.index)"
+        >
+          <span class="item-index">{{ chapter.index + 1 }}</span>
+          <span class="item-title">{{ chapter.title }}</span>
+          <div class="item-status">
+            <span v-if="chapter.index === store.currentIndex" class="status-badge current">当前</span>
+            <span v-else-if="store.isChapterRead(chapter.index)" class="status-badge read">已读</span>
+            <span v-if="isChapterCached(chapter.url)" class="status-badge cached">已缓存</span>
+          </div>
         </div>
-      </div>
+        <div class="catalog-virtual-spacer" :style="{ height: `${catalogPadBottom}px` }"></div>
+      </template>
     </div>
 
     <!-- Bookmarks List -->
@@ -136,12 +139,16 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, nextTick, watch } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import { useReaderStore } from '../../stores/reader'
 import { useAppStore } from '../../stores/app'
 import type { Bookmark } from '../../types'
 import { listBrowserCachedChapterUrls } from '../../utils/browserCache'
 import { isLocalBook } from '../../utils/localBook'
+
+// 固定行高虚拟滚动参数：章节列表项 CSS 强制固定高度（见 .list-item），据此计算可见窗口。
+const CATALOG_ITEM_HEIGHT = 46
+const CATALOG_OVERSCAN = 6
 
 const props = withDefaults(defineProps<{
   initialTab?: 'chapters' | 'bookmarks'
@@ -161,23 +168,76 @@ const bookmarkEditMode = ref(false)
 const selectedBookmarkKeys = ref<Set<string>>(new Set())
 const cachedChapterUrls = ref<Set<string>>(new Set())
 const chapterSearch = ref('')
+const debouncedSearch = ref('')
+let searchDebounceTimer: number | null = null
 
-// Filtered chapters based on search
+// 搜索输入防抖：避免每敲一个字符就对全量章节做 map+filter+重渲染。
+watch(chapterSearch, (val) => {
+  if (searchDebounceTimer !== null) clearTimeout(searchDebounceTimer)
+  searchDebounceTimer = window.setTimeout(() => {
+    debouncedSearch.value = val
+    // 搜索变化后回到列表顶部，便于查看结果（同步虚拟窗口滚动量，避免残留旧偏移导致空白）
+    if (listRef.value) listRef.value.scrollTop = 0
+    catalogScrollTop.value = 0
+  }, 150)
+})
+
+// Filtered chapters based on search（用防抖后的值）
 const filteredChapters = computed(() => {
-  if (!chapterSearch.value.trim()) {
+  const term = debouncedSearch.value.trim().toLowerCase()
+  if (!term) {
     return store.chapters.map((chapter, index) => ({ ...chapter, index }))
   }
-  const searchTerm = chapterSearch.value.toLowerCase().trim()
   return store.chapters
     .map((chapter, index) => ({ ...chapter, index }))
-    .filter(chapter => chapter.title.toLowerCase().includes(searchTerm))
+    .filter(chapter => chapter.title.toLowerCase().includes(term))
 })
+
+// ── 固定行高虚拟滚动：只渲染可见窗口内的章节，数千章目录也不产生上千 DOM 节点 ──
+const catalogScrollTop = ref(0)
+const catalogViewportHeight = ref(0)
+const visibleChapters = computed(() => {
+  const list = filteredChapters.value
+  const viewport = catalogViewportHeight.value || 480
+  const start = Math.max(0, Math.floor(catalogScrollTop.value / CATALOG_ITEM_HEIGHT) - CATALOG_OVERSCAN)
+  const end = Math.min(list.length, Math.ceil((catalogScrollTop.value + viewport) / CATALOG_ITEM_HEIGHT) + CATALOG_OVERSCAN)
+  return {
+    start,
+    end,
+    items: list.slice(start, end),
+  }
+})
+const catalogPadTop = computed(() => visibleChapters.value.start * CATALOG_ITEM_HEIGHT)
+const catalogPadBottom = computed(() => {
+  const list = filteredChapters.value
+  return Math.max(0, (list.length - visibleChapters.value.end) * CATALOG_ITEM_HEIGHT)
+})
+
+function onCatalogScroll(event: Event) {
+  catalogScrollTop.value = (event.target as HTMLElement).scrollTop
+}
+
+let catalogResizeObserver: ResizeObserver | null = null
+function measureViewport() {
+  if (listRef.value) catalogViewportHeight.value = listRef.value.clientHeight
+}
 
 onMounted(() => {
   activeTab.value = props.initialTab
+  measureViewport()
+  if (listRef.value && typeof ResizeObserver !== 'undefined') {
+    catalogResizeObserver = new ResizeObserver(() => measureViewport())
+    catalogResizeObserver.observe(listRef.value)
+  }
   scrollToCurrent()
   store.fetchBookmarks()
   void refreshCachedChapterState()
+})
+
+onBeforeUnmount(() => {
+  if (searchDebounceTimer !== null) clearTimeout(searchDebounceTimer)
+  catalogResizeObserver?.disconnect()
+  catalogResizeObserver = null
 })
 
 watch(() => props.initialTab, (tab) => {
@@ -195,16 +255,24 @@ watch(() => store.book?.bookUrl, () => {
   void refreshCachedChapterState()
 })
 
+// chapters 是整体替换的数组，无需 deep 监听（deep 会连带监听每项属性变化，
+// 触发不必要的 IndexedDB 缓存全扫）。refreshChapters 替换引用即可触发。
 watch(() => store.chapters, () => {
   void refreshCachedChapterState()
-}, { deep: true })
+})
 
 function scrollToCurrent() {
   nextTick(() => {
-    const activeEl = listRef.value?.querySelector('.list-item.active')
-    if (activeEl) {
-      activeEl.scrollIntoView({ block: 'center' })
-    }
+    const el = listRef.value
+    if (!el) return
+    // 虚拟滚动下当前项可能未渲染，改用 index 直接计算滚动位置（居中）。
+    const idx = debouncedSearch.value.trim()
+      ? filteredChapters.value.findIndex(ch => ch.index === store.currentIndex)
+      : store.currentIndex
+    if (idx < 0) return
+    const target = Math.max(0, idx * CATALOG_ITEM_HEIGHT - el.clientHeight / 2 + CATALOG_ITEM_HEIGHT / 2)
+    el.scrollTop = target
+    catalogScrollTop.value = target
   })
 }
 
@@ -519,6 +587,19 @@ function formatDate(ts?: number) {
   cursor: pointer;
   transition: all 0.2s;
   border-bottom: 1px solid rgba(0,0,0,0.02);
+}
+
+/* 章节项固定行高（配合虚拟滚动的 CATALOG_ITEM_HEIGHT=46）；书签项保持自适应高度 */
+.catalog-chapter-item {
+  height: 46px;
+  box-sizing: border-box;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+.catalog-virtual-spacer {
+  flex-shrink: 0;
+  pointer-events: none;
 }
 
 .list-item:hover {

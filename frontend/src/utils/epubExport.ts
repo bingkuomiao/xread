@@ -6,7 +6,6 @@
  * - 图片下载失败时不内嵌，章节 XHTML 保留原远程 <img src> 占位（在线可看）；
  * - 书头（书名/作者/简介）写入 OPF metadata，不插入正文。
  */
-import { Zip, ZipPassThrough, strToU8 } from 'fflate'
 import { appendAuthQueryParams } from './secureAccess'
 
 export interface ComicChapter {
@@ -152,6 +151,8 @@ export function buildImageProxyUrl(
  * 峰值内存与图片总量解耦，避免数千张图撑爆标签页导致浏览器崩溃刷新。
  */
 export async function buildComicEpub(params: ComicEpubParams): Promise<ComicEpubResult> {
+  // fflate 仅漫画导出用到（约几十 KB），动态加载避免进首屏主包。
+  const { Zip, ZipPassThrough, strToU8 } = await import('fflate')
   const failedImages: string[] = []
   const failedSet = new Set<string>()
   const spineHtmlFiles: string[] = []

@@ -77,8 +77,11 @@ export interface LocalBookBackupData {
  * bookUrl 原样返回，恢复时按相同 hash 写回，保证打开书签/进度对得上。
  */
 export function exportLocalBooksData(bookUrls: string[]): Promise<LocalBookBackupData[]> {
-  return http.post<{ books: LocalBookBackupData[] }>('/exportLocalBooks', { bookUrls })
-    .then((r) => r.data?.books ?? [])
+  // 后端 /exportLocalBooks 直接返回 LocalBookBackupData[] 数组（ApiResponse::ok(array)），
+  // http 层解包后 r.data 即数组本身。旧实现误读 r.data.books 恒为 undefined → 回退空数组，
+  // 导致 WebDAV 备份静默丢失全部本地书正文。此处直接取数组并做形状防御。
+  return http.post<LocalBookBackupData[]>('/exportLocalBooks', { bookUrls })
+    .then((r) => (Array.isArray(r.data) ? r.data : []))
 }
 
 /** 按原 bookUrl 写回本地书正文，返回成功恢复的书数。 */

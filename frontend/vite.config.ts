@@ -36,6 +36,15 @@ export default defineConfig({
           if (id.includes('node_modules/axios')) {
             return 'vendor-http'
           }
+          // 大型可选依赖（播放器/压缩包）只被动态 import 使用，归入 vendor-misc 会被
+          // 首屏 modulepreload 无条件下载。排除它们，让 Rollup 随动态 import 拆成独立懒加载块。
+          if (
+            id.includes('node_modules/hls.js') ||
+            id.includes('node_modules/artplayer') ||
+            id.includes('node_modules/fflate')
+          ) {
+            return undefined
+          }
           if (id.includes('node_modules')) {
             return 'vendor-misc'
           }

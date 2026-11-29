@@ -375,7 +375,7 @@ import { countBrowserBookCache } from '../utils/browserCache'
 import { APP_VIEWPORT_CHANGE_EVENT, syncViewportSize } from '../utils/viewport'
 import { isReaderInteractiveClickTarget } from '../utils/readerClick'
 import { parseMediaContent, buildMediaProxyUrl } from '../utils/mediaContent'
-import Hls from 'hls.js'
+import type Hls from 'hls.js'
 import { parseLrc, type LrcLine } from '../utils/lrcParser'
 import { readMediaProgress, writeMediaProgress, createMediaProgressThrottle } from '../utils/mediaProgress'
 import { createReaderProgressAutoSaveScheduler, createReaderProgressExitSaver } from '../utils/readerProgressAutoSave'
@@ -886,8 +886,17 @@ const mediaPlaybackUrl = computed(() => {
 // ── 听书 / 短剧播放进度与控制 ──
 const mediaPlayerRef = ref<HTMLMediaElement | null>(null)
 let hlsInstance: Hls | null = null
+// hls.js 仅在播放 m3u8 时才需要（体积较大），动态加载并缓存 Promise，避免进首屏主包。
+let hlsCtorPromise: Promise<typeof import('hls.js').default> | null = null
+function loadHlsCtor() {
+  if (!hlsCtorPromise) hlsCtorPromise = import('hls.js').then((m) => m.default)
+  return hlsCtorPromise
+}
+// 竞态标记：异步加载期间若切章/卸载，放弃本次 setup，避免给已销毁的 video 挂载实例。
+let hlsSetupToken = 0
 
 function destroyHls() {
+  hlsSetupToken++
   if (hlsInstance) {
     try {
       hlsInstance.destroy()
@@ -896,8 +905,9 @@ function destroyHls() {
   }
 }
 
-function setupHlsIfNeeded() {
+async function setupHlsIfNeeded() {
   destroyHls()
+  const token = hlsSetupToken
   const media = mediaContent.value
   if (!media || media.kind !== 'video') return
   const videoEl = mediaPlayerRef.value as HTMLVideoElement | null
@@ -919,6 +929,8 @@ function setupHlsIfNeeded() {
   }
 
   // 其他现代浏览器（Chrome / Edge / Firefox）通过 hls.js 解复用
+  const Hls = await loadHlsCtor()
+  if (token !== hlsSetupToken) return
   if (Hls.isSupported()) {
     const hls = new Hls({
       enableWorker: true,
@@ -1701,6 +1713,30 @@ function loadSavedReadingPosition() {
   }
 }
 
+/**
+ * 在按文档顺序排列（top 单调递增）的段落中，二分找到最后一个 top <= anchorY 的段落。
+ * 相比逐个 forEach + getBoundingClientRect 的 O(n) 全量布局读取，降为 O(log n) 次测量，
+ * 减少长章节"停止滚动保存"时的同步布局抖动。
+ */
+function findActiveParagraph(paragraphs: HTMLElement[], anchorY: number) {
+  if (!paragraphs.length) return { paragraphIndex: 0, paragraphProgress: 0 }
+  let lo = 0
+  let hi = paragraphs.length - 1
+  let found = 0
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    if (paragraphs[mid].getBoundingClientRect().top <= anchorY) {
+      found = mid
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  const rect = paragraphs[found].getBoundingClientRect()
+  const paragraphProgress = rect.height > 0 ? Math.max(0, Math.min(1, (anchorY - rect.top) / rect.height)) : 0
+  return { paragraphIndex: found, paragraphProgress }
+}
+
 function saveReadingPosition(options: { force?: boolean } = {}) {
   const key = getPositionStorageKey()
   const container = scrollContainerRef.value
@@ -1729,32 +1765,14 @@ function saveReadingPosition(options: { force?: boolean } = {}) {
     const section = container.querySelector(`.continuous-chapter[data-chapter-index="${store.currentIndex}"]`) as HTMLElement | null
     const paragraphs = Array.from(section?.querySelectorAll('.chapter-text p') || []) as HTMLElement[]
     if (paragraphs.length) {
-      let activeParagraph = paragraphs[0]
-      let paragraphIndex = 0
-      paragraphs.forEach((paragraph, index) => {
-        if (paragraph.getBoundingClientRect().top <= anchorViewportY) {
-          activeParagraph = paragraph
-          paragraphIndex = index
-        }
-      })
-      const rect = activeParagraph.getBoundingClientRect()
-      const paragraphProgress = rect.height > 0 ? Math.max(0, Math.min(1, (anchorViewportY - rect.top) / rect.height)) : 0
+      const { paragraphIndex, paragraphProgress } = findActiveParagraph(paragraphs, anchorViewportY)
       basePosition.paragraphIndex = paragraphIndex
       basePosition.paragraphProgress = paragraphProgress
     }
   } else if (!isHorizontalPageMode.value) {
     const paragraphs = Array.from(chapterTextRef.value?.querySelectorAll('p') || []) as HTMLElement[]
     if (paragraphs.length) {
-      let activeParagraph = paragraphs[0]
-      let paragraphIndex = 0
-      paragraphs.forEach((paragraph, index) => {
-        if (paragraph.getBoundingClientRect().top <= anchorViewportY) {
-          activeParagraph = paragraph
-          paragraphIndex = index
-        }
-      })
-      const rect = activeParagraph.getBoundingClientRect()
-      const paragraphProgress = rect.height > 0 ? Math.max(0, Math.min(1, (anchorViewportY - rect.top) / rect.height)) : 0
+      const { paragraphIndex, paragraphProgress } = findActiveParagraph(paragraphs, anchorViewportY)
       basePosition.paragraphIndex = paragraphIndex
       basePosition.paragraphProgress = paragraphProgress
     }

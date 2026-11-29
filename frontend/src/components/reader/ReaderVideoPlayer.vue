@@ -117,8 +117,8 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
-import Artplayer from 'artplayer'
-import Hls from 'hls.js'
+import type Artplayer from 'artplayer'
+import type Hls from 'hls.js'
 import { buildAuthHeaderValues } from '../../utils/secureAccess'
 import { buildVideoFileName } from '../../utils/localBook'
 import { isBackgroundTaskActive } from '../../utils/videoDownloadSession'
@@ -156,10 +156,25 @@ const isIOS =
   /iPad|iPhone|iPod/.test(navigator.userAgent) ||
   (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
 
-// 双击统一走自定义全屏：关闭 ArtPlayer 内置双击（PC 切全屏 / 移动端播放暂停），
-// 改由我们监听 dblclick 调用 toggleFullscreen（含 iOS 系统原生全屏），两个平台行为一致。
-Artplayer.MOBILE_DBCLICK_PLAY = false
-Artplayer.DBCLICK_FULLSCREEN = false
+// artplayer / hls.js 体积较大且仅进入本播放器时才需要，动态加载并缓存，避免进首屏主包。
+type ArtplayerCtor = typeof import('artplayer').default
+type HlsCtor = typeof import('hls.js').default
+let ArtCtor: ArtplayerCtor | null = null
+let HlsCtorLocal: HlsCtor | null = null
+let playersLoadPromise: Promise<void> | null = null
+function loadPlayers(): Promise<void> {
+  if (!playersLoadPromise) {
+    playersLoadPromise = Promise.all([import('artplayer'), import('hls.js')]).then(([artMod, hlsMod]) => {
+      ArtCtor = artMod.default
+      HlsCtorLocal = hlsMod.default
+      // 双击统一走自定义全屏：关闭 ArtPlayer 内置双击（PC 切全屏 / 移动端播放暂停），
+      // 改由我们监听 dblclick 调用 toggleFullscreen（含 iOS 系统原生全屏），两个平台行为一致。
+      ArtCtor.MOBILE_DBCLICK_PLAY = false
+      ArtCtor.DBCLICK_FULLSCREEN = false
+    })
+  }
+  return playersLoadPromise
+}
 
 const artContainerRef = ref<HTMLDivElement | null>(null)
 // 更多面板的 Teleport 目标：ArtPlayer 的 .art-video-player 节点。
@@ -625,8 +640,18 @@ function togglePip() {
   closeMorePanel()
 }
 
-function initPlayer() {
+let initToken = 0
+async function initPlayer() {
   if (!artContainerRef.value || !props.url) return
+  const token = ++initToken
+
+  // 动态加载播放器库（首次进入本组件时才下载），加载期间若切集/卸载则放弃本次初始化。
+  try {
+    await loadPlayers()
+  } catch {
+    return
+  }
+  if (token !== initToken || !artContainerRef.value) return
 
   if (art) {
     art.destroy(false)
@@ -647,7 +672,7 @@ function initPlayer() {
 
   const isM3u8 = /\.m3u8(?:\?|$)/i.test(props.url)
 
-  art = new Artplayer({
+  art = new ArtCtor!({
     container: artContainerRef.value,
     url: props.url,
     volume: 0.8,
@@ -707,6 +732,7 @@ function initPlayer() {
     ],
     customType: {
       m3u8: function (video: HTMLVideoElement, url: string, artInstance: Artplayer) {
+        const Hls = HlsCtorLocal!
         if (Hls.isSupported()) {
           destroyHls()
           const hls = new Hls({
@@ -833,6 +859,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  initToken++ // 使未完成的异步初始化失效，避免卸载后仍创建播放器
   destroyHls()
   // 组件销毁：停止轮询；后端任务按 TTL 自行完成/清理
   stopDownloadPolling()

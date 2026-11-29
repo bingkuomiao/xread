@@ -211,6 +211,9 @@ export const useReaderStore = defineStore('reader', () => {
   const readChapterKeys = ref<Set<string>>(new Set())
   const progressDirty = ref(false)
   const lastServerProgressKey = ref('')
+  // 滚动写盘节流：滚动时 chapterScrollProgress 高频变化，整本书+全目录的 session
+  // 序列化开销大，改为 trailing 合并写入；换章等关键节点仍走 saveReaderSession 立即写。
+  let sessionSaveTimer: number | null = null
 
   const currentChapter = computed(() => chapters.value[currentIndex.value] || null)
   const hasNext = computed(() => currentIndex.value < chapters.value.length - 1)
@@ -358,6 +361,11 @@ export const useReaderStore = defineStore('reader', () => {
   )
 
   function saveReaderSession() {
+    // 立即写入路径会取消尚未触发的节流写，避免重复序列化。
+    if (sessionSaveTimer !== null) {
+      clearTimeout(sessionSaveTimer)
+      sessionSaveTimer = null
+    }
     if (!book.value || !chapters.value.length) return
     const payload: PersistedReaderSession = {
       book: book.value,
@@ -367,6 +375,17 @@ export const useReaderStore = defineStore('reader', () => {
       updatedAt: Date.now(),
     }
     localStorage.setItem(READER_SESSION_KEY, JSON.stringify(payload))
+  }
+
+  // 滚动高频路径：trailing 节流，停止滚动后合并写入一次完整 session。
+  // 精确的段落级位置由 ReaderView 的 saveReadingPosition 独立保存，核心进度走服务端，
+  // 因此这里延迟 300ms 不会丢失用户进度，却能把序列化次数从上百次降到 1 次。
+  function scheduleReaderSessionSave() {
+    if (sessionSaveTimer !== null) return
+    sessionSaveTimer = window.setTimeout(() => {
+      sessionSaveTimer = null
+      saveReaderSession()
+    }, 300)
   }
 
   function encodeServerProgress(progress = chapterScrollProgress.value) {
@@ -1482,7 +1501,7 @@ export const useReaderStore = defineStore('reader', () => {
   function setChapterScrollProgress(value: number) {
     chapterScrollProgress.value = Math.max(0, Math.min(1, value))
     syncLocalBookProgress(chapterScrollProgress.value)
-    saveReaderSession()
+    scheduleReaderSessionSave()
     markProgressDirty()
   }
 
@@ -1557,6 +1576,12 @@ export const useReaderStore = defineStore('reader', () => {
   }
 
   function clear() {
+    // 离开阅读器前 flush 未触发的节流写，避免最后一次滚动位置丢失。
+    if (sessionSaveTimer !== null) {
+      clearTimeout(sessionSaveTimer)
+      sessionSaveTimer = null
+      saveReaderSession()
+    }
     book.value = null
     chapters.value = []
     content.value = ''
