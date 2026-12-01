@@ -16,18 +16,25 @@
           <path d="M18 6 6 18M6 6l12 12" />
         </svg>
       </button>
-      <img
-        v-if="coverSrc"
-        :src="coverSrc"
-        :alt="book.name"
-        class="cover-img"
-        loading="lazy"
-        @error="coverFailed = true"
-      />
-      <div v-else class="cover-placeholder">
+      <!-- 占位常驻垫底：封面图加载期间始终显示带书名的占位，避免露出无字白底。
+           封面图绝对定位覆盖其上，加载成功后淡入；失败则留在占位，不出现空窗。 -->
+      <div class="cover-placeholder">
         <span class="cover-title">{{ book.name }}</span>
         <span v-if="displayAuthor" class="cover-author">{{ displayAuthor }}</span>
       </div>
+      <img
+        v-if="coverSrc"
+        :key="coverSrc"
+        ref="coverImgRef"
+        :src="coverSrc"
+        :alt="book.name"
+        class="cover-img"
+        :class="{ 'is-loaded': coverLoaded }"
+        loading="lazy"
+        decoding="async"
+        @load="onCoverLoad"
+        @error="onCoverError"
+      />
 
       <!-- Unread badge -->
       <div v-if="unreadCount > 0 && !editMode" class="unread-badge">
@@ -122,7 +129,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { getCoverUrl } from '../api/bookshelf'
 import { isLocalBook } from '../utils/localBook'
 import { canShowAiEntry } from '../utils/aiEntryVisibility'
@@ -175,11 +182,35 @@ function handleCoverClick() {
 }
 
 const coverFailed = ref(false)
+// 封面是否已成功加载：未加载/加载失败时保持占位可见，加载成功后淡入封面图，
+// 消除「无字白底 → 封面」的闪烁空窗。
+const coverLoaded = ref(false)
+const coverImgRef = ref<HTMLImageElement | null>(null)
 
-// 封面地址变化（如同书多源封面择优替换了串图/缺封面）时，重置失败标记以重新加载新封面。
+function onCoverLoad() {
+  coverLoaded.value = true
+}
+
+function onCoverError() {
+  coverFailed.value = true
+  coverLoaded.value = false
+}
+
+// 封面地址变化（如同书多源封面择优替换了串图/缺封面、或本地书补封面写回）时，
+// 重置失败/加载标记，让新封面从占位重新淡入。
 watch(
   () => (props.book as Book).customCoverUrl || props.book.coverUrl,
-  () => { coverFailed.value = false },
+  () => {
+    coverFailed.value = false
+    coverLoaded.value = false
+    // 图片可能已在浏览器缓存命中，load 事件先于监听绑定触发而丢失；
+    // 下一帧用 complete + naturalWidth 兜底，避免缓存图一直停在占位态。
+    void nextTick(() => {
+      const img = coverImgRef.value
+      if (img && img.complete && img.naturalWidth > 0) coverLoaded.value = true
+    })
+  },
+  { immediate: true },
 )
 
 const asBook = computed(() => props.book as Book)
@@ -374,10 +405,20 @@ const bookIntro = computed(() => {
   pointer-events: none;
 }
 
+/* 封面图绝对定位覆盖在常驻占位之上：未加载成功时透明（露出带书名的占位），
+   成功后淡入。不设 z-index，靠 DOM 顺序保证角标/书脊遮罩仍在封面之上。 */
 .cover-img {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
+  opacity: 0;
+  transition: opacity 0.28s ease;
+}
+
+.cover-img.is-loaded {
+  opacity: 1;
 }
 
 .cover-placeholder {
