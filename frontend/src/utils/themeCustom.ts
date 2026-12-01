@@ -1,22 +1,12 @@
+import type { CustomUiThemeConfig } from '../types'
 import {
   fetchUiThemePreference,
   saveUiThemePreference,
   clearUiThemePreference,
 } from '../api/user'
 
-export interface CustomUiThemeConfig {
-  blur: number // 背景模糊度 (px)
-  opacity: number // 透明度 (%) 100 = 完全不透明
-  enableCustomColor: boolean
-  bgColor: string
-  enableCustomImage: boolean
-  bgImage: string
-  bgSize: 'cover' | 'contain' | 'auto'
-  /** 是否启用自定义全局主题色（按钮/高亮/激活态） */
-  enableCustomPrimary: boolean
-  /** 自定义主题色（十六进制） */
-  primaryColor: string
-}
+// 兼容既有组件从 utils 引用该类型；权威定义在 types/index.ts，此处仅转出。
+export type { CustomUiThemeConfig } from '../types'
 
 export const DEFAULT_PRIMARY_COLOR = '#3b82f6'
 
@@ -221,8 +211,8 @@ export function resetCustomUiTheme() {
 
 // ─── 账号级同步 ───
 // localStorage 仍作为离线缓存与首屏即时生效的来源；服务端 userConfig 负责跟随账号。
-// 同步函数放在本模块而非 api/user.ts：api/user.ts 只以 type 方式引用本模块的类型，
-// type-only import 在编译期擦除，不会形成运行时循环依赖。
+// 同步函数放在本模块而非 api/user.ts：共享类型 CustomUiThemeConfig 已上移到 types/，
+// api 与 utils 都只依赖 types，彻底避免 utils↔api 的运行时/类型环。
 
 /** 本会话用户是否已主动改过界面定制：改过后不再用服务端值覆盖，避免抢走本地操作。 */
 let locallyEditedThisSession = false

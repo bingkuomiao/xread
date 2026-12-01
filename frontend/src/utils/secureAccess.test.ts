@@ -1,8 +1,9 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   appendAuthQueryParams,
   buildAuthHeaderValues,
   computeNeedSecureKey,
+  getAccessToken,
   SECURE_KEY_STORAGE_KEY,
 } from './secureAccess'
 
@@ -36,6 +37,20 @@ describe('secureAccess', () => {
 
     expect(params.get('accessToken')).toBe('alice-token')
     expect(params.get('secureKey')).toBe('admin-key')
+  })
+
+  it('getAccessToken trims token and returns empty string when unavailable', () => {
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => (k === 'accessToken' ? '  abc-token  ' : null),
+    })
+    expect(getAccessToken()).toBe('abc-token')
+
+    vi.stubGlobal('localStorage', {
+      getItem: () => { throw new Error('denied') },
+    })
+    expect(getAccessToken()).toBe('')
+
+    vi.unstubAllGlobals()
   })
 
   it('requires secure key only when the server requires it and current request is not admin authorized', () => {

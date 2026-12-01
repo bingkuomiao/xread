@@ -1,4 +1,5 @@
 import { summarizeHttpErrorBody } from './httpError'
+import { getAccessToken } from './secureAccess'
 
 export const DEFAULT_OPENAI_BASE_URL = 'http://localhost:8825'
 
@@ -102,11 +103,7 @@ export async function requestOpenAISpeechAudio({
 
 function buildReaderAuthHeaders() {
   const headers: Record<string, string> = {}
-  try {
-    const token = localStorage.getItem('accessToken') || ''
-    if (token) headers.Authorization = token
-  } catch {
-    // ignore storage access failures
-  }
+  const token = getAccessToken()
+  if (token) headers.Authorization = token
   return headers
 }

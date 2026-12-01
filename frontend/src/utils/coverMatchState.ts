@@ -1,4 +1,5 @@
 import type { BookSource } from '../types'
+import { readJson, writeJson, removeKey } from './storage'
 
 /**
  * 本地书「静默补封面」的尝试状态。
@@ -18,23 +19,16 @@ const MAX_ENTRIES = 500
 type AttemptMap = Record<string, string>
 
 function loadState(): AttemptMap {
-  try {
-    const raw = localStorage.getItem(STATE_KEY)
-    if (!raw) return {}
-    const parsed = JSON.parse(raw)
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
-    return parsed as AttemptMap
-  } catch {
-    return {}
-  }
+  return readJson<AttemptMap>(
+    STATE_KEY,
+    {},
+    (parsed) => (parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as AttemptMap) : null),
+  )
 }
 
 function saveState(state: AttemptMap) {
-  try {
-    localStorage.setItem(STATE_KEY, JSON.stringify(state))
-  } catch {
-    // 容量不足 / 隐私模式：忽略，退化为每次都尝试（不影响正确性）
-  }
+  // 容量不足 / 隐私模式：writeJson 静默忽略，退化为每次都尝试（不影响正确性）
+  writeJson(STATE_KEY, state)
 }
 
 /**
@@ -112,9 +106,5 @@ export function clearCoverMatchAttempt(bookUrl: string) {
 
 /** 清空全部尝试记录：用于「封面匹配」开关从关→开时，强制重新匹配一轮 */
 export function clearAllCoverMatchAttempts() {
-  try {
-    localStorage.removeItem(STATE_KEY)
-  } catch {
-    // 忽略
-  }
+  removeKey(STATE_KEY)
 }

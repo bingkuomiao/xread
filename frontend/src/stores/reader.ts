@@ -24,6 +24,7 @@ import {
   DEFAULT_OPENAI_BASE_URL,
   requestOpenAISpeechAudio,
 } from '../utils/openaiSpeech'
+import { getAccessToken } from '../utils/secureAccess'
 
 const READER_SESSION_KEY = 'reader-last-session'
 const READER_READ_HISTORY_PREFIX = 'reader-read-history:'
@@ -1280,7 +1281,7 @@ export const useReaderStore = defineStore('reader', () => {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     }
-    const token = localStorage.getItem('accessToken')
+    const token = getAccessToken()
     if (token) {
       headers.Authorization = token
     }
@@ -1536,7 +1537,18 @@ export const useReaderStore = defineStore('reader', () => {
   }
 
   /* ─── Bookmarks ─── */
-  async function fetchBookmarks() {
+  // ReaderView 挂载与 ReaderCatalog 初始化会在同一时刻各拉一次书签；
+  // 用 in-flight promise 去重，避免重复请求（与 appStore.fetchUserInfo 同款模式）。
+  let bookmarksFetchInFlight: Promise<void> | null = null
+  function fetchBookmarks(): Promise<void> {
+    if (bookmarksFetchInFlight) return bookmarksFetchInFlight
+    bookmarksFetchInFlight = doFetchBookmarks().finally(() => {
+      bookmarksFetchInFlight = null
+    })
+    return bookmarksFetchInFlight
+  }
+
+  async function doFetchBookmarks() {
     try {
       const all = await getBookmarks()
       // Filter for current book

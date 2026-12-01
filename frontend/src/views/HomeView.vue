@@ -159,7 +159,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useReaderStore } from '../stores/reader'
@@ -253,6 +253,10 @@ onMounted(async () => {
       router.replace('/reader')
     }
   }
+})
+
+onUnmounted(() => {
+  window.removeEventListener('trigger-local-book-upload', triggerLocalBookUpload)
 })
 
 function triggerLocalBookUpload() {

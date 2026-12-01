@@ -1,6 +1,7 @@
 import { stripTitleMarks } from './localBook'
 import { isPlaceholderAuthor } from './localBookMatch'
 import { hasEffectiveCover } from './bookSourceRecommend'
+import { readJson, writeJson, removeKey } from './storage'
 
 /**
  * 本地书封面复用缓存。
@@ -44,23 +45,16 @@ export function localCoverKey(name: string, author?: string): string {
 }
 
 function loadCache(): CoverCache {
-  try {
-    const raw = localStorage.getItem(CACHE_KEY)
-    if (!raw) return {}
-    const parsed = JSON.parse(raw)
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
-    return parsed as CoverCache
-  } catch {
-    return {}
-  }
+  return readJson<CoverCache>(
+    CACHE_KEY,
+    {},
+    (parsed) => (parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as CoverCache) : null),
+  )
 }
 
 function saveCache(cache: CoverCache) {
-  try {
-    localStorage.setItem(CACHE_KEY, JSON.stringify(cache))
-  } catch {
-    // 容量不足 / 隐私模式：静默降级为不缓存
-  }
+  // 容量不足 / 隐私模式：writeJson 静默降级为不缓存
+  writeJson(CACHE_KEY, cache)
 }
 
 /**
@@ -106,9 +100,5 @@ export function setCachedCover(name: string, author: string | undefined, meta: L
 
 /** 清空封面缓存（设置页可暴露「重置封面匹配缓存」入口）。 */
 export function clearLocalCoverCache() {
-  try {
-    localStorage.removeItem(CACHE_KEY)
-  } catch {
-    // 忽略
-  }
+  removeKey(CACHE_KEY)
 }

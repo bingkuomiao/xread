@@ -157,6 +157,7 @@
                   :src="getCoverUrl(store.book?.customCoverUrl || store.book?.coverUrl)"
                   alt="cover"
                   class="audio-stage-cover"
+                  decoding="async"
                 />
                 <div v-else class="audio-stage-cover-placeholder">
                   <svg viewBox="0 0 24 24" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
@@ -375,6 +376,7 @@ import { countBrowserBookCache } from '../utils/browserCache'
 import { APP_VIEWPORT_CHANGE_EVENT, syncViewportSize } from '../utils/viewport'
 import { isReaderInteractiveClickTarget } from '../utils/readerClick'
 import { parseMediaContent, buildMediaProxyUrl } from '../utils/mediaContent'
+import { getAccessToken } from '../utils/secureAccess'
 import type Hls from 'hls.js'
 import { parseLrc, type LrcLine } from '../utils/lrcParser'
 import { readMediaProgress, writeMediaProgress, createMediaProgressThrottle } from '../utils/mediaProgress'
@@ -767,7 +769,8 @@ function formatChapterHtml(rawText: string) {
  */
 function applyImageLazyLoading(root: HTMLElement) {
   const images = Array.from(root.querySelectorAll('img')) as HTMLImageElement[]
-  if (images.length <= 1) return
+  // 单图也要设置：首图 eager + decoding=async + fetchpriority=high，
+  // 正文常见「单张插图」此前因 <=1 提前返回而完全没应用，导致异步解码优化缺失。
   images.forEach((image, index) => {
     const attrs = imageLoadingAttrs(index)
     image.setAttribute('loading', attrs.loading)
@@ -875,7 +878,7 @@ const mediaFallbackText = computed(() => {
 const mediaPlaybackUrl = computed(() => {
   const media = mediaContent.value
   if (!media) return ''
-  const token = typeof localStorage !== 'undefined' ? localStorage.getItem('accessToken') : null
+  const token = getAccessToken()
   // m3u8 流媒体优先使用源站直链（源站大多带有跨域头且内部相对切片不需要二次代理改写）；非 m3u8 或失败时通过代理
   if (/\.m3u8(?:\?|$)/i.test(media.url)) {
     return media.url
@@ -945,7 +948,7 @@ async function setupHlsIfNeeded() {
           case Hls.ErrorTypes.NETWORK_ERROR:
             // 网络失败尝试代理重试一次
             if (!videoEl.src.includes('bookSourceProxy')) {
-              const proxyUrl = buildMediaProxyUrl(media.url, store.book?.origin, localStorage.getItem('accessToken'))
+              const proxyUrl = buildMediaProxyUrl(media.url, store.book?.origin, getAccessToken())
               hls.loadSource(proxyUrl)
             } else {
               hls.startLoad()
@@ -1140,7 +1143,7 @@ async function downloadMedia() {
   const guessedExt = media.kind === 'video' ? 'mp4' : 'mp3'
   const match = media.url.match(/\.([a-z0-9]{2,4})(?:\?|#|$)/i)
   const ext = match ? match[1].toLowerCase() : guessedExt
-  const token = typeof localStorage !== 'undefined' ? localStorage.getItem('accessToken') : null
+  const token = getAccessToken()
   const downloadUrl = buildMediaProxyUrl(media.url, store.book?.origin, token)
 
   try {

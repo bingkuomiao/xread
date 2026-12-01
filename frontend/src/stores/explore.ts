@@ -8,6 +8,7 @@ import {
   parseExploreCategories,
   type ExploreCategory,
 } from '../utils/exploreCategories'
+import { readJson, writeJson, readRaw, writeRaw } from '../utils/storage'
 
 /**
  * 发现页首页书列缓存：按「书源 + 榜单 + 变量」维度缓存 `exploreBook` 第 1 页，
@@ -47,34 +48,31 @@ const BOOKS_PERSIST_MAX = 10
 
 /** 从 localStorage 同步恢复书列缓存（模块加载时执行一次）。仅接受非空书列，遵循 1.0.120 约束。 */
 function loadBooksCache(): Map<string, CachedBooks> {
-  const map = new Map<string, CachedBooks>()
-  try {
-    const raw = localStorage.getItem(BOOKS_STORAGE_KEY)
-    if (!raw) return map
-    const parsed = JSON.parse(raw) as Record<string, CachedBooks>
-    for (const [key, value] of Object.entries(parsed || {})) {
-      if (value && Array.isArray(value.books) && value.books.length > 0 && typeof value.ts === 'number') {
-        map.set(key, value)
+  return readJson<Map<string, CachedBooks>>(
+    BOOKS_STORAGE_KEY,
+    new Map<string, CachedBooks>(),
+    (parsed) => {
+      const map = new Map<string, CachedBooks>()
+      const records = (parsed ?? {}) as Record<string, CachedBooks>
+      for (const [key, value] of Object.entries(records)) {
+        if (value && Array.isArray(value.books) && value.books.length > 0 && typeof value.ts === 'number') {
+          map.set(key, value)
+        }
       }
-    }
-  } catch {
-    // 存储不可用或数据损坏：退化为纯内存缓存，不影响功能
-  }
-  return map
+      return map
+    },
+  )
 }
 
 const booksCache = loadBooksCache()
 
 /** 把当前缓存落盘（容量不足/隐私模式时静默降级为纯内存缓存）。 */
 function persistBooksCache() {
-  try {
-    const entries = Array.from(booksCache.entries()).slice(-BOOKS_PERSIST_MAX)
-    const obj: Record<string, CachedBooks> = {}
-    for (const [key, value] of entries) obj[key] = value
-    localStorage.setItem(BOOKS_STORAGE_KEY, JSON.stringify(obj))
-  } catch {
-    // 忽略：localStorage 不可用时仍保留内存缓存
-  }
+  const entries = Array.from(booksCache.entries()).slice(-BOOKS_PERSIST_MAX)
+  const obj: Record<string, CachedBooks> = {}
+  for (const [key, value] of entries) obj[key] = value
+  // 容量不足 / localStorage 不可用时 writeJson 静默降级，仍保留内存缓存
+  writeJson(BOOKS_STORAGE_KEY, obj)
 }
 
 /** 统一写入缓存 + 裁剪 + 落盘，保证所有写路径行为一致。 */
@@ -114,11 +112,7 @@ export const EXPLORE_SOURCE_KEY = 'xread-explore-source'
 
 /** 安全读取本地偏好（SSR / 隐私模式 / 测试环境下 localStorage 可能不可用）。 */
 function readSavedExploreSource(): string | null {
-  try {
-    return localStorage.getItem(EXPLORE_SOURCE_KEY)
-  } catch {
-    return null
-  }
+  return readRaw(EXPLORE_SOURCE_KEY)
 }
 
 /**
@@ -358,11 +352,8 @@ export const useExploreStore = defineStore('explore', () => {
     // 无论当前是否已在使用该源，都先记住用户偏好：
     // 书源工作区的开关可能在「当前源恰好已生效」时被拨到开，
     // 若此时提前 return，偏好没写进去，开关会立刻弹回「关」。
-    try {
-      localStorage.setItem(EXPLORE_SOURCE_KEY, url)
-    } catch {
-      // 隐私模式 / 无 localStorage 环境下跳过持久化，当前会话仍生效
-    }
+    // 隐私模式 / 无 localStorage 环境下 writeRaw 静默跳过持久化，当前会话仍生效
+    writeRaw(EXPLORE_SOURCE_KEY, url)
     if (activeSourceUrl.value === url) return
     void applySource(url)
   }

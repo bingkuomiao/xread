@@ -1,3 +1,5 @@
+import { readRaw } from './storage'
+
 export const SECURE_KEY_STORAGE_KEY = 'secureKey'
 
 type StorageLike = Pick<Storage, 'getItem'>
@@ -32,4 +34,12 @@ export function computeNeedSecureKey(params: {
 
 export function readStoredSecureKey(storage: StorageLike = localStorage) {
   return storage.getItem(SECURE_KEY_STORAGE_KEY)?.trim() || ''
+}
+
+/**
+ * 读取访问令牌的统一入口：trim 规范化，localStorage 不可用 / 隐私模式返回空串。
+ * 供散落在 UI / store 里的手写 getItem('accessToken') 收敛到一处。
+ */
+export function getAccessToken(): string {
+  return readRaw('accessToken')?.trim() || ''
 }

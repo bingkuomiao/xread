@@ -1,14 +1,18 @@
 import axios from 'axios'
 import type { ApiResponse } from '../types'
 import { buildAuthHeaderValues } from '../utils/secureAccess'
+import { detectAuthChallenge, friendlyAuthMessage } from '../utils/httpError'
 
-let lastNeedLoginDispatchAt = 0
+const lastAuthDispatchAt: Record<'need-login' | 'need-admin', number> = {
+  'need-login': 0,
+  'need-admin': 0,
+}
 
-function dispatchNeedLogin() {
+function dispatchAuthChallenge(kind: 'need-login' | 'need-admin') {
   const now = Date.now()
-  if (now - lastNeedLoginDispatchAt < 1500) return
-  lastNeedLoginDispatchAt = now
-  window.dispatchEvent(new CustomEvent('need-login'))
+  if (now - lastAuthDispatchAt[kind] < 1500) return
+  lastAuthDispatchAt[kind] = now
+  window.dispatchEvent(new CustomEvent(kind))
 }
 
 const http = axios.create({
@@ -38,10 +42,9 @@ http.interceptors.response.use(
       return response
     }
     if (!data.isSuccess) {
-      if (data.errorMsg === 'NEED_LOGIN' || data.data === 'NEED_LOGIN') {
-        dispatchNeedLogin()
-      }
-      return Promise.reject(new Error(data.errorMsg || '请求失败'))
+      const challenge = detectAuthChallenge(data.errorMsg, data.data)
+      if (challenge) dispatchAuthChallenge(challenge)
+      return Promise.reject(new Error(friendlyAuthMessage(data.errorMsg || '请求失败')))
     }
     // Return unwrapped data
     response.data = data.data
@@ -50,15 +53,14 @@ http.interceptors.response.use(
   (error) => {
     const data = error.response?.data as Partial<ApiResponse> | undefined
     if (data && typeof data === 'object') {
-      if (data.errorMsg === 'NEED_LOGIN' || data.data === 'NEED_LOGIN') {
-        dispatchNeedLogin()
-      }
+      const challenge = detectAuthChallenge(data.errorMsg, data.data)
+      if (challenge) dispatchAuthChallenge(challenge)
       if (typeof data.errorMsg === 'string' && data.errorMsg.trim()) {
-        return Promise.reject(new Error(data.errorMsg))
+        return Promise.reject(new Error(friendlyAuthMessage(data.errorMsg)))
       }
     }
     if (error.response?.status === 401) {
-      dispatchNeedLogin()
+      dispatchAuthChallenge('need-login')
     }
     return Promise.reject(new Error(error.message || '请求失败'))
   }

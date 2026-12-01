@@ -12,6 +12,7 @@ import type {
 } from '../types'
 import { isAiBookConfigReady, isAiBookImageConfigReady } from './aiBookConfig'
 import { summarizeHttpErrorBody } from './httpError'
+import { getAccessToken } from './secureAccess'
 
 export type AiBookChatMessage = {
   role: 'system' | 'user' | 'assistant' | 'tool'
@@ -549,7 +550,7 @@ export async function uploadGeneratedMap({
   formData.append('file', blob, filename)
 
   const headers: Record<string, string> = {}
-  const token = safeLocalStorageGet('accessToken')
+  const token = getAccessToken()
   if (token) {
     headers.Authorization = token
   }
@@ -1256,17 +1257,9 @@ async function fetchImageBlob(imageUrl: string, fetchImpl: typeof fetch, useBack
 
 function buildReaderAuthHeaders() {
   const headers: Record<string, string> = {}
-  const token = safeLocalStorageGet('accessToken')
+  const token = getAccessToken()
   if (token) {
     headers.Authorization = token
   }
   return headers
-}
-
-function safeLocalStorageGet(key: string) {
-  try {
-    return localStorage.getItem(key) || ''
-  } catch {
-    return ''
-  }
 }

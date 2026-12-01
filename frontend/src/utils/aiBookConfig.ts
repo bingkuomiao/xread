@@ -1,4 +1,5 @@
 import type { AiBookConfig } from '../types'
+import { readJson, writeJson } from './storage'
 
 export const DEFAULT_AI_BOOK_CONFIG: AiBookConfig = {
   modelSource: 'browser',
@@ -34,29 +35,29 @@ function normalizeBaseUrl(url?: string | null) {
 }
 
 export function getAiBookConfig(username?: string | null): AiBookConfig {
-  try {
-    const raw = localStorage.getItem(storageKey(username))
-    if (!raw) return { ...DEFAULT_AI_BOOK_CONFIG }
-    const parsed = JSON.parse(raw) as LegacyAiBookConfig
-    const legacyBaseUrl = normalizeBaseUrl(parsed.baseUrl)
-    const legacyApiKey = (parsed.apiKey || '').trim()
-    return {
-      ...DEFAULT_AI_BOOK_CONFIG,
-      modelSource: parsed.modelSource === 'server' ? 'server' : 'browser',
-      textBaseUrl: normalizeBaseUrl(parsed.textBaseUrl || legacyBaseUrl || DEFAULT_AI_BOOK_CONFIG.textBaseUrl),
-      textApiKey: (parsed.textApiKey || legacyApiKey || DEFAULT_AI_BOOK_CONFIG.textApiKey).trim(),
-      textModel: (parsed.textModel || DEFAULT_AI_BOOK_CONFIG.textModel).trim(),
-      textUseFullUrl: Boolean(parsed.textUseFullUrl),
-      imageBaseUrl: normalizeBaseUrl(parsed.imageBaseUrl || legacyBaseUrl || DEFAULT_AI_BOOK_CONFIG.imageBaseUrl),
-      imageApiKey: (parsed.imageApiKey || legacyApiKey || DEFAULT_AI_BOOK_CONFIG.imageApiKey).trim(),
-      imageModel: (parsed.imageModel || DEFAULT_AI_BOOK_CONFIG.imageModel).trim(),
-      imageSize: (parsed.imageSize || DEFAULT_AI_BOOK_CONFIG.imageSize).trim(),
-      imageUseFullUrl: Boolean(parsed.imageUseFullUrl),
-      useBackendProxy: Boolean(parsed.useBackendProxy),
-    }
-  } catch {
-    return { ...DEFAULT_AI_BOOK_CONFIG }
-  }
+  return readJson<AiBookConfig>(
+    storageKey(username),
+    { ...DEFAULT_AI_BOOK_CONFIG },
+    (parsed) => {
+      const config = (parsed ?? {}) as LegacyAiBookConfig
+      const legacyBaseUrl = normalizeBaseUrl(config.baseUrl)
+      const legacyApiKey = (config.apiKey || '').trim()
+      return {
+        ...DEFAULT_AI_BOOK_CONFIG,
+        modelSource: config.modelSource === 'server' ? 'server' : 'browser',
+        textBaseUrl: normalizeBaseUrl(config.textBaseUrl || legacyBaseUrl || DEFAULT_AI_BOOK_CONFIG.textBaseUrl),
+        textApiKey: (config.textApiKey || legacyApiKey || DEFAULT_AI_BOOK_CONFIG.textApiKey).trim(),
+        textModel: (config.textModel || DEFAULT_AI_BOOK_CONFIG.textModel).trim(),
+        textUseFullUrl: Boolean(config.textUseFullUrl),
+        imageBaseUrl: normalizeBaseUrl(config.imageBaseUrl || legacyBaseUrl || DEFAULT_AI_BOOK_CONFIG.imageBaseUrl),
+        imageApiKey: (config.imageApiKey || legacyApiKey || DEFAULT_AI_BOOK_CONFIG.imageApiKey).trim(),
+        imageModel: (config.imageModel || DEFAULT_AI_BOOK_CONFIG.imageModel).trim(),
+        imageSize: (config.imageSize || DEFAULT_AI_BOOK_CONFIG.imageSize).trim(),
+        imageUseFullUrl: Boolean(config.imageUseFullUrl),
+        useBackendProxy: Boolean(config.useBackendProxy),
+      }
+    },
+  )
 }
 
 export function saveAiBookConfig(username: string | null | undefined, config: AiBookConfig) {
@@ -73,7 +74,7 @@ export function saveAiBookConfig(username: string | null | undefined, config: Ai
     imageUseFullUrl: Boolean(config.imageUseFullUrl),
     useBackendProxy: Boolean(config.useBackendProxy),
   }
-  localStorage.setItem(storageKey(username), JSON.stringify(next))
+  writeJson(storageKey(username), next)
   return next
 }
 

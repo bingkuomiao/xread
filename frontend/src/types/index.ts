@@ -346,3 +346,18 @@ export interface AiBookModelUpdate {
   shouldRegenerateMap: boolean
   mapPrompt?: string
 }
+
+/** 界面定制偏好（背景图/背景色/模糊/透明度/主题色）。定义在此处供 api 与 utils 共用，避免 utils↔api 类型环。 */
+export interface CustomUiThemeConfig {
+  blur: number // 背景模糊度 (px)
+  opacity: number // 透明度 (%) 100 = 完全不透明
+  enableCustomColor: boolean
+  bgColor: string
+  enableCustomImage: boolean
+  bgImage: string
+  bgSize: 'cover' | 'contain' | 'auto'
+  /** 是否启用自定义全局主题色（按钮/高亮/激活态） */
+  enableCustomPrimary: boolean
+  /** 自定义主题色（十六进制） */
+  primaryColor: string
+}
