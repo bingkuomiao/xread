@@ -5,7 +5,7 @@
 > 各分类文档仍然保留，用于按主题细查；本文以「能直接用」为目标，含鉴权、通用约定、
 > 全接口速查、关键接口详解、变更历史与易错点。
 >
-> 最后更新：v1.0.48.217（2026-11-28）
+> 最后更新：v1.0.48.221（2026-11-30）
 
 ---
 
@@ -231,6 +231,12 @@ Authorization: Bearer <token>
 | `/reader3/uploadFileToWebdav` | POST | 上传 |
 | `/reader3/deleteWebdavFile(List)` | POST | 删除 |
 | `/reader3/getWebdavFile(List)` | GET | 读取 |
+| `/reader3/createWebdavFolder` | POST | 在指定目录下创建文件夹（**v1.0.48+9 起**） |
+
+> WebDAV 有两套认证：标准 WebDAV 端点 `/reader3/webdav/*path` 面向第三方客户端，走 HTTP Basic（用户名+密码）；
+> 上表中的 `uploadFileToWebdav`/`deleteWebdavFile(List)`/`createWebdavFolder` 等管理接口面向应用前端，走 accessToken 统一鉴权。
+> 两者共用同一套路径安全校验与存储根目录，但认证凭证不通用。
+> `createWebdavFolder` 请求体 `{ parent?: string, name: string }`（`parent` 默认 `/`），`name` 必须为单个路径段（禁止 `/`、`\`、`.`/`..` 及隐藏名），返回文件夹名；父目录须存在且不可重名。
 
 ### 3.11 AI / 视频 / 版本 / 健康
 
@@ -344,6 +350,7 @@ GET /reader3/cover?path=<来源>&accessToken=<token>&secureKey=<key>
 | v1.0.48.217 | 无接口变动 | 章节列表进程内缓存 + 正文格式化缓存 + 图片懒加载，纯前端/内部 |
 | v1.0.48.218 | 无接口变动 | 本地书禁止切换书源（前端拦截）、书架排序同步、暗色白边、缓存页返回栈调整；**后端代码零改动，后端版本保持 1.0.48+7** |
 | v1.0.48+8（前端 v1.0.48.219） | `GET /reader3/cover` 响应内容变动 | AVIF/HEIC 封面由后端用内置 ffmpeg 转 JPEG 返回（`Content-Type: image/jpeg`），解决 KOReader/PW3 无 libavif 无法解码问题；请求结构不变，仅响应类型对 AVIF/HEIC 变化。**后端版本升至 1.0.48+8**；已归档 cover.md |
+| v1.0.48+9（前端 v1.0.48.221） | 新增 `POST /reader3/createWebdavFolder` | 面向应用前端的 WebDAV 管理接口（accessToken 鉴权），在指定目录下创建文件夹；请求体 `{ parent?, name }`，含路径穿越防护。**后端版本升至 1.0.48+9**；已归档 INTEGRATION.md 3.10 节 |
 
 > 归档规则（长期）：**只要后端接口有任何变动，必须同步更新 `docs/api/` 对应文档**，
 > 并在本表追加一行。另：**每次修改后端代码必须提升后端版本号**（`Cargo.toml` 的 `1.0.48+N` 加 1）并重编双架构二进制。

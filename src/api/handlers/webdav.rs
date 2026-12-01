@@ -26,6 +26,14 @@ pub struct WebdavDeleteListRequest {
     pub path: Option<Vec<String>>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct WebdavCreateFolderRequest {
+    /// 父目录（相对于 webdav home），如 "/" 或 "/backups"
+    pub parent: Option<String>,
+    /// 新文件夹名称（单个路径段，不能包含 / 或 \）
+    pub name: Option<String>,
+}
+
 pub async fn get_webdav_file_list(
     State(state): State<AppState>,
     auth: AuthContext,
@@ -198,6 +206,46 @@ pub async fn delete_webdav_file_list(
         }
     }
     Ok(Json(ApiResponse::ok(Value::String("".to_string()))))
+}
+
+/// 在指定目录下创建文件夹（走 accessToken 认证，供备份与文件管理界面使用）。
+/// 与标准 WebDAV 的 MKCOL（Basic 认证）并行存在，但共用同一套路径安全校验与存储根目录。
+pub async fn create_webdav_folder(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<WebdavCreateFolderRequest>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let user_ns = require_webdav_user_ns(&state, auth.access_token()).await?;
+    let home = webdav_home(&state, &user_ns).await?;
+
+    let parent = req.parent.unwrap_or_else(|| "/".to_string());
+    let name = req.name.unwrap_or_default();
+    let name = name.trim();
+    if name.is_empty() {
+        return Ok(Json(ApiResponse::err("文件夹名不能为空")));
+    }
+    // 名称必须是单个路径段：禁止路径分隔符、`.`/`..` 穿越、以及隐藏名（列表会忽略以 . 开头的项）。
+    if name.contains('/') || name.contains('\\') || name == "." || name == ".." || name.starts_with('.') {
+        return Ok(Json(ApiResponse::err("文件夹名不合法")));
+    }
+
+    let mut parts = normalize_rel_path(&parent)?;
+    parts.push(name.to_string());
+    let target = join_parts(&home, &parts);
+
+    // 父目录必须存在且为目录，避免 create_dir 在错误位置创建或抛原始 IO 错误。
+    let parent_full = join_parts(&home, &normalize_rel_path(&parent)?);
+    if !parent_full.exists() || !parent_full.is_dir() {
+        return Ok(Json(ApiResponse::err("父目录不存在")));
+    }
+    if target.exists() {
+        return Ok(Json(ApiResponse::err("同名文件或文件夹已存在")));
+    }
+    fs::create_dir(&target)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    Ok(Json(ApiResponse::ok(Value::String(name.to_string()))))
 }
 
 pub async fn webdav_handler(

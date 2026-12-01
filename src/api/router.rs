@@ -269,6 +269,10 @@ pub fn build_router(state: AppState) -> Router {
             "/reader3/deleteWebdavFileList",
             post(handlers::delete_webdav_file_list),
         )
+        .route(
+            "/reader3/createWebdavFolder",
+            post(handlers::create_webdav_folder),
+        )
         .route("/reader3/webdav/*path", any(handlers::webdav_handler))
         .route("/reader3/login", post(handlers::login))
         .route("/reader3/logout", post(handlers::logout))

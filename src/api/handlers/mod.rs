@@ -42,8 +42,8 @@ pub use user::{
     get_user_list, login, logout, reset_password, save_user_config, update_user, upload_file,
 };
 pub use webdav::{
-    delete_webdav_file, delete_webdav_file_list, get_webdav_file, get_webdav_file_list,
-    upload_file_to_webdav, webdav_handler,
+    create_webdav_folder, delete_webdav_file, delete_webdav_file_list, get_webdav_file,
+    get_webdav_file_list, upload_file_to_webdav, webdav_handler,
 };
 
 use crate::error::error::ApiResponse;

@@ -42,6 +42,9 @@
                   class="hidden-input"
                   @change="handleUpload"
                 />
+                <button class="action-btn" :disabled="working || creatingFolder" @click="startCreateFolder">
+                  创建文件夹
+                </button>
               </div>
               <button
                 class="action-btn danger"
@@ -55,6 +58,22 @@
             <div class="path-bar">
               <span class="path-label">当前目录</span>
               <code>{{ currentPath }}</code>
+            </div>
+
+            <div v-if="creatingFolder" class="create-folder-bar">
+              <span class="create-folder-label">在 <code>{{ currentPath }}</code> 下新建</span>
+              <input
+                ref="folderNameInputRef"
+                v-model="newFolderName"
+                class="folder-name-input"
+                type="text"
+                placeholder="文件夹名称"
+                :disabled="working"
+                @keydown.enter="submitCreateFolder"
+                @keydown.esc="cancelCreateFolder"
+              />
+              <button class="action-btn primary" :disabled="working" @click="submitCreateFolder">确定</button>
+              <button class="action-btn" :disabled="working" @click="cancelCreateFolder">取消</button>
             </div>
 
             <div v-if="errorMessage" class="notice error">
@@ -131,9 +150,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useAppStore } from '../stores/app'
 import {
+  createWebdavFolder,
   deleteWebdavFile,
   deleteWebdavFileList,
   getWebdavFileBlob,
@@ -163,12 +183,15 @@ const emit = defineEmits<{
 
 const appStore = useAppStore()
 const fileInputRef = ref<HTMLInputElement | null>(null)
+const folderNameInputRef = ref<HTMLInputElement | null>(null)
 const currentPath = ref('/')
 const entries = ref<EntryRow[]>([])
 const selectedPaths = ref<string[]>([])
 const loading = ref(false)
 const working = ref(false)
 const errorMessage = ref('')
+const creatingFolder = ref(false)
+const newFolderName = ref('')
 
 const webdavAvailable = computed(() => {
   if (!appStore.isSecureMode) return true
@@ -196,6 +219,8 @@ watch(
     if (!visible) {
       errorMessage.value = ''
       selectedPaths.value = []
+      creatingFolder.value = false
+      newFolderName.value = ''
     }
   },
 )
@@ -286,6 +311,42 @@ function openEntry(entry: EntryRow) {
 
 function triggerUpload() {
   fileInputRef.value?.click()
+}
+
+function startCreateFolder() {
+  creatingFolder.value = true
+  newFolderName.value = ''
+  void nextTick(() => folderNameInputRef.value?.focus())
+}
+
+function cancelCreateFolder() {
+  creatingFolder.value = false
+  newFolderName.value = ''
+}
+
+async function submitCreateFolder() {
+  const name = newFolderName.value.trim()
+  if (!name) {
+    appStore.showToast('请输入文件夹名称', 'error')
+    return
+  }
+  // 与后端保持一致的校验：单个路径段，禁止分隔符与 . / .. 穿越
+  if (name.includes('/') || name.includes('\\') || name === '.' || name === '..' || name.startsWith('.')) {
+    appStore.showToast('文件夹名称不合法', 'error')
+    return
+  }
+  working.value = true
+  try {
+    await createWebdavFolder(currentPath.value, name)
+    appStore.showToast('文件夹已创建', 'success')
+    creatingFolder.value = false
+    newFolderName.value = ''
+    await loadFiles(currentPath.value)
+  } catch (error) {
+    appStore.showToast((error as Error).message || '创建文件夹失败', 'error')
+  } finally {
+    working.value = false
+  }
 }
 
 async function handleUpload(event: Event) {
@@ -576,6 +637,44 @@ async function mergeBackup(entry: EntryRow) {
   border-radius: var(--radius-sm);
   background: var(--color-bg-sunken);
   color: var(--color-text);
+}
+
+.create-folder-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: var(--space-3) var(--space-6) 0;
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-sunken);
+}
+
+.create-folder-label {
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+}
+
+.create-folder-label code {
+  color: var(--color-primary);
+}
+
+.folder-name-input {
+  flex: 1;
+  min-width: 160px;
+  min-height: 38px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-border-light);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-elevated);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--text-sm);
+}
+
+.folder-name-input:focus {
+  outline: none;
+  border-color: var(--color-primary);
 }
 
 .notice {

@@ -59,3 +59,8 @@ export function deleteWebdavFile(path: string) {
 export function deleteWebdavFileList(paths: string[]) {
   return http.post<string>('/deleteWebdavFileList', { path: paths }).then((r) => r.data)
 }
+
+/** 在当前目录（parent）下创建一个文件夹；name 必须是单个路径段。 */
+export function createWebdavFolder(parent: string, name: string) {
+  return http.post<string>('/createWebdavFolder', { parent, name }).then((r) => r.data)
+}
