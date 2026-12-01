@@ -12,6 +12,7 @@ import type { UserInfo, VersionUpdateInfo } from '../types'
 import { applySystemTheme } from '../utils/systemUi'
 import { computeNeedSecureKey, readStoredSecureKey, SECURE_KEY_STORAGE_KEY } from '../utils/secureAccess'
 import { clearAllCoverMatchAttempts } from '../utils/coverMatchState'
+import { setCurrentAccount } from '../utils/accountScope'
 
 export const useAppStore = defineStore('app', () => {
   // ─── Theme ───
@@ -84,6 +85,8 @@ export const useAppStore = defineStore('app', () => {
     try {
       const data = await getUserInfo()
       userInfo.value = data.userInfo
+      // 同步账号标识：登录 / 切换账号 / 会话失效时，让本地缓存与服务端同步感知账号变化。
+      setCurrentAccount(data.userInfo?.username)
       isSecureMode.value = data.secure
       secureKeyRequired.value = data.secureKeyRequired
       adminAuthorized.value = data.adminAuthorized
@@ -99,6 +102,8 @@ export const useAppStore = defineStore('app', () => {
       }
     } catch {
       isLoggedIn.value = false
+      // 拉取失败（如 token 失效）时清空账号标识，避免继续命中旧账号的本地缓存。
+      setCurrentAccount('')
     } finally {
       userInfoLoaded.value = true
     }
@@ -107,6 +112,7 @@ export const useAppStore = defineStore('app', () => {
   function setUser(user: UserInfo) {
     userInfo.value = user
     isLoggedIn.value = true
+    setCurrentAccount(user.username)
     adminAuthorized.value = adminAuthorized.value || !!user.isAdmin
     needSecureKey.value = computeNeedSecureKey({
       secure: isSecureMode.value,
@@ -122,6 +128,7 @@ export const useAppStore = defineStore('app', () => {
   function clearUser() {
     userInfo.value = null
     isLoggedIn.value = false
+    setCurrentAccount('')
     localStorage.removeItem('accessToken')
   }
 
@@ -138,6 +145,7 @@ export const useAppStore = defineStore('app', () => {
   function updateUserInfo(next: UserInfo | null) {
     userInfo.value = next
     isLoggedIn.value = !!next?.username
+    setCurrentAccount(next?.username)
   }
 
   async function checkVersionUpdate(force = false) {

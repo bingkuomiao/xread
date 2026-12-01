@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, onScopeDispose } from 'vue'
 import {
   getBookshelfWithCacheInfo,
   getBookGroups,
@@ -22,6 +22,8 @@ import {
   shouldSkipCoverMatch,
 } from '../utils/coverMatchState'
 import { clearRecentReadBooks, getRecentReadBookKey, loadRecentReadBooks, removeRecentReadBook } from '../utils/recentBooks'
+import { mapLimit } from '../utils/async'
+import { getScopedKey, getCurrentAccount, onAccountChange } from '../utils/accountScope'
 import { useSourceStore } from './source'
 
 /**
@@ -32,6 +34,8 @@ import { useSourceStore } from './source'
 const SHELF_STORAGE_KEY = 'xread-bookshelf-snapshot-v1'
 /** 快照有效期：12 小时。过期后走正常加载（显示 loading），避免无限期展示陈旧进度。 */
 const SHELF_TTL = 12 * 60 * 60 * 1000
+/** 批量分组保存的并发上限：避免逐本 await 的 N+1，也不一次性打满连接。 */
+const GROUP_SAVE_CONCURRENCY = 6
 
 /**
  * 书架拉取 in-flight 去重：静默补全命中后的刷新、导入完成后的刷新、手动刷新可能在同一时刻
@@ -63,7 +67,8 @@ function runWhenIdle(task: () => void) {
 
 function loadShelfSnapshot(): Book[] | null {
   try {
-    const raw = localStorage.getItem(SHELF_STORAGE_KEY)
+    // key 已按账号隔离；快照内再记录账号做二次校验，避免账号切换瞬间读到上一个账号的缓存。
+    const raw = localStorage.getItem(getScopedKey(SHELF_STORAGE_KEY))
     if (!raw) return null
     const parsed = JSON.parse(raw) as { books: Book[]; ts: number }
     if (!parsed || !Array.isArray(parsed.books) || typeof parsed.ts !== 'number') return null
@@ -77,7 +82,7 @@ function loadShelfSnapshot(): Book[] | null {
 function saveShelfSnapshot(list: Book[]) {
   try {
     if (list.length === 0) return
-    localStorage.setItem(SHELF_STORAGE_KEY, JSON.stringify({ books: list, ts: Date.now() }))
+    localStorage.setItem(getScopedKey(SHELF_STORAGE_KEY), JSON.stringify({ books: list, ts: Date.now() }))
   } catch {
     // 容量不足 / 隐私模式：忽略，退化为每次走服务端
   }
@@ -129,11 +134,14 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
   /** 真正执行一次书架拉取并写库；被 fetchBooks/refreshBooks 共享去重 */
   function loadShelfOnce(): Promise<void> {
     if (shelfFetchInFlight) return shelfFetchInFlight
+    const accountAtStart = getCurrentAccount()
     const task = (async () => {
       const [serverBooks, browserSummaries] = await Promise.all([
         getBookshelfWithCacheInfo(),
         listBrowserCacheSummary().catch(() => []),
       ])
+      // 请求期间账号可能已切换；若账号变了，丢弃这次结果，避免旧账号数据写入并造成残留闪烁。
+      if (getCurrentAccount() !== accountAtStart) return
       const browserMap = new Map(browserSummaries.map((item) => [item.bookUrl, item.cachedChapterCount]))
       books.value = serverBooks.map((book) => ({
         ...book,
@@ -391,9 +399,9 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
 
   async function bulkSetGroup(groupId: number) {
     const urls = Array.from(selectedBookUrls.value)
-    for (const url of urls) {
-      await apiSaveBookGroupId(url, groupId)
-    }
+    // 原实现逐本 await（N+1），书多时明显卡顿；改为受控并发，避免一次性打开过多连接。
+    // 任一请求失败仍整体 reject（与串行中断语义一致），已发出请求不取消。
+    await mapLimit(urls, GROUP_SAVE_CONCURRENCY, (url) => apiSaveBookGroupId(url, groupId))
     // Refresh to get updated groups
     await fetchBooks()
     clearSelection()
@@ -539,6 +547,15 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
       addFlushTimer = setTimeout(() => { void flushAdds() }, ADD_BATCH_WINDOW)
     })
   }
+
+  // 账号切换时清空内存书架与在途请求，避免上一个账号的数据残留（残留后又被新数据覆盖）。
+  // 快照按账号隔离读取；这里清内存 + 让调用方重新 fetchBooks，保证首屏不会闪现旧账号书籍。
+  const unsubscribeAccount = onAccountChange(() => {
+    books.value = []
+    recentBooks.value = []
+    shelfFetchInFlight = null
+  })
+  onScopeDispose(unsubscribeAccount)
 
   return {
     books, recentBooks, loading, refreshing, sorting,

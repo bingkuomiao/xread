@@ -51,6 +51,23 @@ describe('阅读统计统一数据源', () => {
     expect(out.completedBooks).toEqual(['url-x'])
   })
 
+  it('markChapterRead 会顺带清理历史重复项', () => {
+    localStorage.setItem('xread-reading-stats-v2', JSON.stringify({
+      totalSeconds: 0,
+      dailyGoalMinutes: 120,
+      dailyRecords: {},
+      bookRecords: {},
+      openedBooks: [],
+      readChapters: ['url-a#0', 'url-a#0', 'url-a#1'],
+      completedBooks: [],
+    }))
+    markChapterRead('url-a', 2, 5)
+    const out = loadReadingStats()
+    expect(out.readChapters.filter((k) => k === 'url-a#0')).toHaveLength(1)
+    expect(out.readChapters).toContain('url-a#1')
+    expect(out.readChapters).toContain('url-a#2')
+  })
+
   it('统一 summary 与 recordReadingTime 累加一致，两页面数据源相同', () => {
     recordReadingTime(120, { bookUrl: 'url-z', bookName: 'Z' })
     const unified = getUnifiedSummary()

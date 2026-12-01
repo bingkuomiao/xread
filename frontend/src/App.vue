@@ -56,6 +56,10 @@ import {
   syncUiThemeFromServer,
   resetUiThemeSessionMark,
 } from './utils/themeCustom'
+import {
+  syncReadingStatsFromServer,
+  resetReadingStatsSessionMark,
+} from './utils/readingStats'
 
 const route = useRoute()
 const appStore = useAppStore()
@@ -69,17 +73,21 @@ onMounted(() => {
   appStore.fetchUserInfo()
 })
 
-// 登录状态上升沿触发界面定制同步（覆盖冷启动已登录、登录弹窗、need-login、切换账号）：
-// - 登录后从服务端拉取覆盖本地，让定制跟随账号；
-// - 退出登录清空会话编辑标记，保证下次登录能正常拉取新账号的配置。
-// isLoggedIn 初始为 false，冷启动 fetchUserInfo 置为 true 时即触发，无需额外监听 userInfoLoaded。
+// 账号身份变化触发界面定制 + 阅读记录的同步（覆盖冷启动已登录、登录弹窗、need-login、切换账号）：
+// - 登录 / 切换账号：从服务端拉取覆盖本地，让定制与统计跟随账号；
+// - 退出登录：清空会话编辑标记与待上行任务，保证下次登录能干净地同步新账号。
+// 同时监听 isLoggedIn 与 username：单纯切换账号时 isLoggedIn 不变，仅 username 变化，
+// 必须监听 username 才能触发；Vue 对多源 watch 在同一 tick 合并，登录时两者同时变化只回调一次。
 watch(
-  () => appStore.isLoggedIn,
-  (loggedIn, wasLoggedIn) => {
-    if (loggedIn && !wasLoggedIn) {
+  [() => appStore.isLoggedIn, () => appStore.userInfo?.username || ''],
+  ([loggedIn, username], [wasLoggedIn, wasUsername]) => {
+    const identityChanged = username !== wasUsername
+    if (loggedIn && (!wasLoggedIn || identityChanged)) {
       void syncUiThemeFromServer()
+      void syncReadingStatsFromServer()
     } else if (!loggedIn) {
       resetUiThemeSessionMark()
+      resetReadingStatsSessionMark()
     }
   },
 )
@@ -91,12 +99,18 @@ async function handleNeedLogin() {
   }
 }
 
+function handleNeedAdmin() {
+  appStore.showToast('当前操作需要管理员权限', 'warning')
+}
+
 onMounted(() => {
   window.addEventListener('need-login', handleNeedLogin)
+  window.addEventListener('need-admin', handleNeedAdmin)
 })
 
 onUnmounted(() => {
   window.removeEventListener('need-login', handleNeedLogin)
+  window.removeEventListener('need-admin', handleNeedAdmin)
 })
 </script>
 
