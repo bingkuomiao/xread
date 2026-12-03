@@ -297,9 +297,17 @@ function doSearch(rawKey: string) {
   // 若把前缀原样下发，书源的 {{key}} 会把它拼进真实搜索 URL（如
   // searchkey=x:甲木仙经），部分站点把它当无效查询而返回空/默认榜单，导致搜不到书。
   // 分类只决定前端 UI 与搜索范围（searchScope），不参与书源检索，故下发前剥离前缀。
+  // 精确匹配 + 多源搜索时，后端默认 search_size=50 会在前 24 个源凑满 50 条后
+  // 触发 stop_adding（book.rs），后续含精确命中结果的书源根本不会被派发搜索，
+  // 表现为「单源能搜到、全源搜不到」。传足够大的 searchSize（覆盖所有启用书源
+  // 的结果条数）让后端搜完所有源；单书源模式只有一个源，无需放大。
+  const needsFullScan = appStore.exactMatch && searchScope.value !== 'source'
   eventSource = searchBookMultiSSE({
     key: plainKeyword(finalKey),
     concurrentCount: 24,
+    searchSize: needsFullScan
+      ? Math.max(500, sourceOptions.value.length * 30)
+      : undefined,
     bookSourceGroup: searchScope.value === 'group' ? selectedGroup.value : undefined,
     bookSourceUrl: searchScope.value === 'source' ? selectedSourceUrl.value : undefined,
   })

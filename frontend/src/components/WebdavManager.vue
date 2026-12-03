@@ -61,7 +61,6 @@
             </div>
 
             <div v-if="creatingFolder" class="create-folder-bar">
-              <span class="create-folder-label">在 <code>{{ currentPath }}</code> 下新建</span>
               <input
                 ref="folderNameInputRef"
                 v-model="newFolderName"
@@ -648,15 +647,6 @@ async function mergeBackup(entry: EntryRow) {
   padding: var(--space-3) var(--space-4);
   border-radius: var(--radius-md);
   background: var(--color-bg-sunken);
-}
-
-.create-folder-label {
-  color: var(--color-text-secondary);
-  font-size: var(--text-sm);
-}
-
-.create-folder-label code {
-  color: var(--color-primary);
 }
 
 .folder-name-input {
