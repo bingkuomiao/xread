@@ -1,7 +1,7 @@
 {
   "name": "xread-frontend",
   "private": true,
-  "version": "1.0.48.223",
+  "version": "1.0.48.225",
   "type": "module",
   "scripts": {
     "dev": "vite",

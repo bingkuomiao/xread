@@ -84,14 +84,22 @@
               <div v-if="loading" class="empty-state">正在加载文件列表...</div>
               <div v-else-if="entries.length === 0" class="empty-state">当前目录为空</div>
               <div v-else v-for="entry in entries" :key="entry.path" class="file-row">
-                <label class="file-check" v-if="!entry.toParent">
+                <label v-if="entry.toParent" class="file-check" title="全选当前目录下的文件">
+                  <input
+                    type="checkbox"
+                    :checked="allCurrentSelected"
+                    :indeterminate.prop="someCurrentSelected && !allCurrentSelected"
+                    :disabled="working || currentDirFilePaths.length === 0"
+                    @change="toggleSelectAllCurrent"
+                  />
+                </label>
+                <label v-else class="file-check">
                   <input
                     type="checkbox"
                     :checked="selectedPaths.includes(entry.path)"
                     @change="toggleSelection(entry.path)"
                   />
                 </label>
-                <span v-else class="file-check placeholder"></span>
 
                 <button
                   class="file-main"
@@ -186,6 +194,18 @@ const folderNameInputRef = ref<HTMLInputElement | null>(null)
 const currentPath = ref('/')
 const entries = ref<EntryRow[]>([])
 const selectedPaths = ref<string[]>([])
+// 当前目录内的文件条目（不含目录与 .. 导航行），用于 .. 行的「全选当前目录文件」
+const currentDirFilePaths = computed<string[]>(() =>
+  entries.value.filter((entry) => !entry.toParent && !entry.isDirectory).map((entry) => entry.path),
+)
+// 当前目录文件是否全部选中
+const allCurrentSelected = computed<boolean>(() =>
+  currentDirFilePaths.value.length > 0 && currentDirFilePaths.value.every((p) => selectedPaths.value.includes(p)),
+)
+// 当前目录文件是否部分选中（用于半选态）
+const someCurrentSelected = computed<boolean>(() =>
+  currentDirFilePaths.value.some((p) => selectedPaths.value.includes(p)),
+)
 const loading = ref(false)
 const working = ref(false)
 const errorMessage = ref('')
@@ -265,6 +285,23 @@ function toggleSelection(path: string) {
     selectedPaths.value = selectedPaths.value.filter((item) => item !== path)
   } else {
     selectedPaths.value = selectedPaths.value.concat(path)
+  }
+}
+
+/**
+ * .. 行的「全选当前目录文件」：按当前目录文件整体切换。
+ * 全选时把尚未勾选的文件补进选中；取消时把这些文件从选中移除，
+ * 不影响其它目录文件（其它目录文件也不会出现在当前目录列表里）。
+ */
+function toggleSelectAllCurrent() {
+  const paths = currentDirFilePaths.value
+  if (!paths.length) return
+  const shouldSelect = !allCurrentSelected.value
+  if (shouldSelect) {
+    selectedPaths.value = Array.from(new Set([...selectedPaths.value, ...paths]))
+  } else {
+    const toRemove = new Set(paths)
+    selectedPaths.value = selectedPaths.value.filter((item) => !toRemove.has(item))
   }
 }
 

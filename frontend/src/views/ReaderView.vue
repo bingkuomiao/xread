@@ -314,6 +314,7 @@
       :style="{
         width: config.pageWidth + 'px',
         marginTop: (config.fontSize * config.lineHeight / 2) + 'px',
+        fontSize: (config.fontSize * PAGE_FOOTER_FONT_RATIO) + 'px',
       }"
     >
       <span class="reader-page-footer-title">{{ pageFooter.title }}</span>
@@ -442,9 +443,14 @@ const chapterTextRef = ref<HTMLElement>()
 const showControls = ref(false)
 const showPcSidebars = ref(false)
 
-// 翻页态标志：点击翻页（pageForward/pageBackward/点击跳屏）后置 true，用户手势/滚轮滚动或自动阅读时置 false。
-// 一物两用：① 抑制翻页后的二次吸附（消除晃动）；② 驱动页尾页码仅在「翻页动作」后出现，滚动时隐藏。
+// 吸附抑制标志：点击翻页（pageForward/pageBackward/点击跳屏）后置 true，用户触摸时置 false。
+// 仅用于抑制翻页后的二次吸附（消除晃动）。
 const suppressSnapUntilUserScroll = ref(false)
+// 页尾显隐标志：与吸附标志解耦，专供页尾页码使用。
+// 点击翻页后置 true 显示；手指真实滑动 / 滚轮滚动 / 自动阅读时置 false 隐藏。
+// 解耦原因：移动端点击翻页会先触发 touchstart，若沿用吸附标志，会在 touchstart 阶段被清掉，
+// 出现「翻页过程中页尾消失、正文占据其位置、翻页后又出现」的闪烁。
+const footerPagingVisible = ref(false)
 
 /** 页尾信息：左章节名 + 右「当前屏/本章总屏」，在滚动/切章时实时更新。 */
 const pageFooter = ref<{ title: string; current: number; total: number }>({ title: '', current: 1, total: 1 })
@@ -454,7 +460,7 @@ const showPageFooter = computed(() => {
   if (store.loading || mediaContent.value || isHorizontalPageMode.value) return false
   if (!store.currentChapter) return false
   // 滚动阅读（手势/滚轮/自动滚动）时隐藏页尾页码，仅在「点击翻页」动作后才显示
-  if (store.isAutoScrolling || !suppressSnapUntilUserScroll.value) return false
+  if (store.isAutoScrolling || !footerPagingVisible.value) return false
   return !!(formattedContent.value || continuousChapters.value.length)
 })
 
@@ -1459,6 +1465,8 @@ function pageForward() {
   // 点击翻页落点已经过 snapPageTarget 对齐末行，抑制自由滚动吸附避免二次抖动
   suppressScrollSnapUntil = Date.now() + 500
   suppressSnapUntilUserScroll.value = true
+  // 点击翻页：整段翻页过程保持页尾显示，避免 touchstart 阶段闪烁
+  footerPagingVisible.value = true
   if (isHorizontalPageMode.value) {
     const maxPage = Math.max(0, horizontalPages.value.length - 1)
     if (horizontalPageIndex.value >= maxPage) {
@@ -1487,6 +1495,8 @@ function pageBackward() {
   // 点击翻页落点已经过 snapPageTarget 对齐末行，抑制自由滚动吸附避免二次抖动
   suppressScrollSnapUntil = Date.now() + 500
   suppressSnapUntilUserScroll.value = true
+  // 点击翻页：整段翻页过程保持页尾显示，避免 touchstart 阶段闪烁
+  footerPagingVisible.value = true
   if (isHorizontalPageMode.value) {
     if (horizontalPageIndex.value <= 0) {
       prevChapter()
@@ -2009,6 +2019,9 @@ const {
 // 收窄为 0.4~0.6（原 0.3~0.7），避免屏幕下半部点击正文时误触唤出菜单。
 const MENU_ZONE_TOP = 0.4
 const MENU_ZONE_BOTTOM = 0.6
+// 页尾字号相对正文字号的比例：正文默认 21px、页尾原 11.5px，约 0.55。
+// 字号随正文字体等比缩放，用户调大/调小正文时页尾同步变化，保持视觉协调。
+const PAGE_FOOTER_FONT_RATIO = 0.55
 
 // Click behavior
 function handleBackgroundClick(e: Event) {
@@ -2095,6 +2108,8 @@ function clickZoneAction(zone: 'prev' | 'menu' | 'next') {
   const delta = pageScrollStep(container) // 按整行翻页，避免半行截断与相邻屏重复
   // 本函数内的落点均经过 snapPageTarget 对齐，压制翻页后的二次吸附
   suppressSnapUntilUserScroll.value = true
+  // 点击翻页：整段翻页过程保持页尾显示，避免 touchstart 阶段闪烁
+  footerPagingVisible.value = true
 
   if (config.value.clickAction === 'next') {
     pageForward()
@@ -2254,11 +2269,18 @@ function handleScroll() {
   serverProgressAutoSaveScheduler.schedule()
 }
 
-function handleTouchStart(_event: TouchEvent) {
+function handleTouchStart(event: TouchEvent) {
   stopAutoScroll()
   hideSelectionMenu()
-  // 用户主动触摸后，恢复自由滑动的末行吸附能力（同时隐藏页尾页码）
+  // 用户触摸：恢复自由滑动的末行吸附能力；但不在这里隐藏页尾页码。
+  // 点击翻页同样会触发 touchstart，若此刻隐藏页尾，翻页 click 到达前会出现「页码消失、正文占位」闪烁。
   suppressSnapUntilUserScroll.value = false
+  const touch = event.touches?.[0]
+  if (touch) {
+    touchState.value.startX = touch.clientX
+    touchState.value.startY = touch.clientY
+    touchState.value.startAt = Date.now()
+  }
   // 小说阅读模式下完全使用原生上下滚动，禁用水平手势与左右翻页滑动，避免移动端乱跳
   touchState.value.moving = false
 }
@@ -2266,10 +2288,20 @@ function handleTouchStart(_event: TouchEvent) {
 function handleUserWheel() {
   // 桌面端滚轮也是用户主动滚动，恢复末行吸附（同时隐藏页尾页码）
   suppressSnapUntilUserScroll.value = false
+  footerPagingVisible.value = false
 }
 
-function handleTouchMove(_event: TouchEvent) {
-  // 小说阅读不拦截任何 touchmove，保证原生纵向平滑滚动
+function handleTouchMove(event: TouchEvent) {
+  // 小说阅读不拦截任何 touchmove，保证原生纵向平滑滚动；
+  // 仅当手指产生真实位移（滑动阅读）时才隐藏页尾页码，纯点击翻页（位移极小）不隐藏，避免闪烁。
+  const touch = event.touches?.[0]
+  if (!touch) return
+  const dx = Math.abs(touch.clientX - touchState.value.startX)
+  const dy = Math.abs(touch.clientY - touchState.value.startY)
+  if (Math.max(dx, dy) > 8) {
+    if (footerPagingVisible.value) footerPagingVisible.value = false
+    touchState.value.moving = true
+  }
 }
 
 function handleTouchEnd(_event: TouchEvent) {
@@ -2405,6 +2437,7 @@ watch(() => store.isAutoScrolling, (val) => {
   if (val) {
     // 自动滚动属于滚动阅读，清掉翻页态标志以隐藏页尾页码
     suppressSnapUntilUserScroll.value = false
+    footerPagingVisible.value = false
     startAutoScroll()
   } else stopAutoScroll()
 })
@@ -3289,8 +3322,8 @@ watch(
 /* 页尾：正文滚动区下方的独立底部行，左章节名 / 右「当前屏·本章总屏」。
    作为 flex item 占据真实高度（不悬浮、不覆盖正文），正文滚动区高度相应缩短，
    从根本上避免页码与正文最后一行重叠。颜色/字形继承正文。
-   字号与底部控制面板标签文字保持一致（.m-grid-item span：11.5px / 窄屏 10.5px），
-   使用固定值而非 em，避免随正文字号缩放而失衡。 */
+   字号不再写死，由模板内联样式按正文字号 × PAGE_FOOTER_FONT_RATIO（约 0.55）设置，
+   随正文字体等比缩放；此处仅提供兜底值。 */
 .reader-page-footer {
   flex: 0 0 auto;
   margin: 0 auto;
@@ -3493,10 +3526,4 @@ watch(
 .fade-slide-left-enter-active, .fade-slide-left-leave-active { transition: all 0.3s ease; }
 .fade-slide-left-enter-from, .fade-slide-left-leave-to { transform: translateX(20px); opacity: 0; }
 
-/* 页尾页码行窄屏字号：与底部控制面板标签 .m-grid-item span 的 380px 断点保持一致 */
-@media (max-width: 380px) {
-  .reader-page-footer {
-    font-size: 10.5px;
-  }
-}
 </style>
