@@ -45,7 +45,14 @@
         <span>已选 {{ selectedCount }}</span>
         <button class="mini-btn" type="button" @click="$emit('clear-selection')">清空</button>
         <button class="mini-btn" type="button" @click="$emit('export-selection')">导出选中</button>
-        <button class="mini-btn" type="button" @click="$emit('clear-compat-marks')">兼容选中</button>
+        <!-- 一键把选中的「不兼容/需留意」源人工确认成兼容；再点一次取消确认 -->
+        <button
+          class="mini-btn"
+          :class="{ success: !allSelectedCompatible }"
+          type="button"
+          :title="allSelectedCompatible ? '取消人工确认的「已兼容」标记' : '标记为已兼容（跳过静态启发式判定）'"
+          @click="onCompatClick"
+        >{{ allSelectedCompatible ? '取消兼容' : '兼容选中' }}</button>
         <button class="mini-btn danger" type="button" @click="$emit('delete-selection')">删除选中</button>
       </div>
     </section>
@@ -64,17 +71,27 @@ const props = defineProps<{
   partiallySelected: boolean
   selectedCount: number
   hasSources: boolean
+  /** 选中的书源是否全部带「已兼容」标记（决定按钮是「兼容选中」还是「取消兼容」） */
+  allSelectedCompatible: boolean
 }>()
 
-defineEmits<{
+const emit = defineEmits<{
   'update:filterText': [value: string]
   'update:filterGroup': [value: string]
   'toggle-current-selection': []
   'clear-selection': []
   'export-selection': []
+  'mark-compatible': []
   'clear-compat-marks': []
   'delete-selection': []
 }>()
+
+// 同一个按钮承担「标记兼容 / 取消兼容」：已全部标记时再点即取消。
+// 用分支调用而非三元表达式，避免 vue-tsc 对联合事件名的重载推断报错。
+function onCompatClick() {
+  if (props.allSelectedCompatible) emit('clear-compat-marks')
+  else emit('mark-compatible')
+}
 
 // 选中标记分组时，让闭合态下拉框跟着变色（下拉自身样式，不新增控件）
 const activeTone = computed(
@@ -105,6 +122,10 @@ const activeTone = computed(
   color: #b26a00;
   font-weight: 600;
 }
+.group-option-good {
+  color: var(--color-success);
+  font-weight: 600;
+}
 
 /* 选中标记分组时，闭合态下拉框跟着变色，一眼可见当前筛选 */
 .group-select-bad {
@@ -116,6 +137,11 @@ const activeTone = computed(
   border-color: var(--color-warning);
   color: #b26a00;
   background-color: color-mix(in srgb, var(--color-warning) 10%, var(--color-bg-sunken));
+}
+.group-select-good {
+  border-color: var(--color-success);
+  color: var(--color-success);
+  background-color: color-mix(in srgb, var(--color-success) 8%, var(--color-bg-sunken));
 }
 
 .bulk-check {
@@ -208,6 +234,18 @@ const activeTone = computed(
 
 .mini-btn.danger:hover {
   background: rgba(245, 34, 45, 0.08);
+}
+
+/* 「兼容选中」：主色描边，和批量操作区的浅主色底呼应 */
+.mini-btn.success {
+  color: var(--color-primary);
+  border-color: color-mix(in srgb, var(--color-primary) 40%, transparent);
+  background: color-mix(in srgb, var(--color-primary) 10%, transparent);
+  font-weight: 600;
+}
+
+.mini-btn.success:hover {
+  background: color-mix(in srgb, var(--color-primary) 18%, transparent);
 }
 
 @media (max-width: 760px) {

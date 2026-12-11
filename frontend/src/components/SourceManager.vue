@@ -20,6 +20,7 @@
             @import-local="triggerFileImport"
             @open-subscriptions="subscriptionPanelVisible = true"
             @test-sources="testSources"
+            @generate-source="generatorPanelVisible = true"
             @delete-invalid="removeInvalidSources"
             @create="createSource"
             @close="close"
@@ -41,11 +42,13 @@
             :partially-selected="partiallyFilteredSelected"
             :selected-count="selectedFilteredSources.length"
             :has-sources="filteredSources.length > 0"
+            :all-selected-compatible="allSelectedCompatible"
             @update:filter-text="filterText = $event"
             @update:filter-group="filterGroup = $event"
             @toggle-current-selection="toggleFilteredSelection"
             @clear-selection="clearSelection"
             @export-selection="exportSources"
+            @mark-compatible="markSelectedCompatible"
             @clear-compat-marks="clearSelectedCompatMarks"
             @delete-selection="removeSelectedSources"
           />
@@ -96,6 +99,12 @@
       @sync-subscription="syncSubscription"
       @remove-subscription="removeSubscription"
       @close="subscriptionPanelVisible = false"
+    />
+
+    <SourceGeneratorPanel
+      :visible="generatorPanelVisible"
+      @close="generatorPanelVisible = false"
+      @import="importGeneratedSource"
     />
 
     <Transition name="scale">
@@ -176,7 +185,7 @@ import {
   SOURCE_GROUP_INVALID,
   toBookSourceDeletePayload,
 } from '../utils/sourceSelection'
-import { applyDeepGroup } from '../utils/sourceCompatibility'
+import { applyCompatMark, hasCompatMark } from '../utils/sourceCompatibility'
 import { appendAuthQueryParams } from '../utils/secureAccess'
 import {
   chunkBookSourceUrls,
@@ -189,6 +198,7 @@ import SourceFilterBar from './source-manager/SourceFilterBar.vue'
 import SourceList from './source-manager/SourceList.vue'
 import SourceManagerHeader from './source-manager/SourceManagerHeader.vue'
 import SourceSubscriptionPanel from './source-manager/SourceSubscriptionPanel.vue'
+import SourceGeneratorPanel from './source-manager/SourceGeneratorPanel.vue'
 
 type SourceSubscription = {
   url: string
@@ -256,6 +266,7 @@ const fileInputRef = ref<HTMLInputElement | null>(null)
 const selectedSourceUrls = ref(new Set<string>())
 
 const subscriptionPanelVisible = ref(false)
+const generatorPanelVisible = ref(false)
 const remoteUrl = ref('')
 const subscriptions = ref<SourceSubscription[]>(loadSubscriptions())
 
@@ -297,6 +308,13 @@ const allFilteredSelected = computed(() =>
 
 const partiallyFilteredSelected = computed(() =>
   selectedFilteredSources.value.length > 0 && !allFilteredSelected.value
+)
+
+// 选中的书源是否全部已被人工确认兼容：决定按钮显示「兼容选中」还是「取消兼容」。
+const allSelectedCompatible = computed(
+  () =>
+    selectedFilteredSources.value.length > 0
+    && selectedFilteredSources.value.every((source) => hasCompatMark(source.bookSourceGroup)),
 )
 
 const canLoginSource = computed(() => {
@@ -404,26 +422,58 @@ async function removeSelectedSources() {
 }
 
 /**
- * 取消选中书源的兼容标记（需留意 / 不兼容），保留其余分组不变。
- * 只改 bookSourceGroup，不触碰书源其它字段；写回服务端后同步本地镜像，
- * 并自增分组版本号让弹窗/管理页的分组下拉同步刷新。
+ * 把选中书源人工确认为「已兼容」：写入「已兼容」分组标记，同时清掉
+ * 「需留意 / 不兼容」。静态检测看到该标记即直接判 A，所以检测页立刻变兼容，
+ * 不再出现「点了兼容、检测里还不兼容」的割裂。
+ */
+async function markSelectedCompatible() {
+  const targets = selectedFilteredSources.value
+  if (!targets.length) {
+    appStore.showToast('请先选择要标记为兼容的书源', 'warning')
+    return
+  }
+  const toUpdate: BookSource[] = []
+  for (const source of targets) {
+    const current = source.bookSourceGroup || ''
+    const next = applyCompatMark(current, true)
+    if (next !== current) toUpdate.push({ ...source, bookSourceGroup: next })
+  }
+  if (!toUpdate.length) {
+    appStore.showToast('选中的书源已是兼容状态', 'warning')
+    return
+  }
+  try {
+    await saveBookSources(toUpdate)
+    const groups = new Map(toUpdate.map((s) => [s.bookSourceUrl, s.bookSourceGroup]))
+    sources.value = sources.value.map((source) =>
+      groups.has(source.bookSourceUrl)
+        ? { ...source, bookSourceGroup: groups.get(source.bookSourceUrl) }
+        : source,
+    )
+    appStore.bumpSourceGroupVersion()
+    appStore.showToast(`已将 ${toUpdate.length} 个书源标记为兼容`, 'success')
+  } catch (e: unknown) {
+    appStore.showToast((e as Error).message || '标记兼容失败', 'error')
+  }
+}
+
+/**
+ * 取消选中书源的人工「已兼容」标记（只去掉该标记，保留其余分组）。
+ * 取消后静态启发式判定重新生效，检测页会按规则重新给出 A / B / C。
  */
 async function clearSelectedCompatMarks() {
   const targets = selectedFilteredSources.value
   if (!targets.length) {
-    appStore.showToast('请先选择要取消标记的书源', 'warning')
+    appStore.showToast('请先选择要取消兼容的书源', 'warning')
     return
   }
-  // 仅对确实带「需留意 / 不兼容」标记的书源发起写回
-  const marked = targets.filter(
-    (source) => applyDeepGroup(source.bookSourceGroup || '', null) !== (source.bookSourceGroup || ''),
-  )
+  const marked = targets.filter((source) => hasCompatMark(source.bookSourceGroup))
   const toUpdate: BookSource[] = marked.map((source) => ({
     ...source,
-    bookSourceGroup: applyDeepGroup(source.bookSourceGroup || '', null),
+    bookSourceGroup: applyCompatMark(source.bookSourceGroup || '', false),
   }))
   if (!toUpdate.length) {
-    appStore.showToast('选中的书源没有兼容标记', 'warning')
+    appStore.showToast('选中的书源没有「已兼容」标记', 'warning')
     return
   }
   try {
@@ -815,6 +865,24 @@ async function importRemoteSource() {
     appStore.showToast((e as Error).message || '远程同步失败', 'error')
   } finally {
     endProgress()
+  }
+}
+
+/** 导入书源生成器产出的草稿：去重 → 保存 → 刷新 → 关闭弹窗 */
+async function importGeneratedSource(source: Record<string, unknown>) {
+  const parsed = fillMissingGroup([source as unknown as BookSource])
+  const { toSave, skipped } = dedupeBookSources(parsed, sources.value)
+  if (!toSave.length) {
+    appStore.showToast(`没有可导入的书源（已跳过 ${skipped.length} 个重复）`, 'warning')
+    return
+  }
+  try {
+    await saveSourcesWithProgress(toSave, '导入中')
+    appStore.showToast(`已导入生成的书源，请测试并校正规则`, 'success')
+    await loadSources()
+    generatorPanelVisible.value = false
+  } catch (e: unknown) {
+    appStore.showToast((e as Error).message || '导入失败', 'error')
   }
 }
 

@@ -204,4 +204,70 @@ describe('runDeepTest', () => {
     expect(r.steps.find((s) => s.key === 'content')?.status).toBe('fail')
     expect(r.overall).toBe('fail')
   })
+
+  it('漫画源正文是图片地址列表（无 <img>）：同样按图片数判可用', async () => {
+    const listContent = JSON.stringify([
+      'https://img.example/1.jpg',
+      'https://img.example/2.png?x=1',
+      'https://img.example/3.webp',
+    ])
+    const deps = makeDeps({ content: vi.fn(async () => listContent) })
+    const r = await runDeepTest(SOURCE, '海贼王', deps)
+
+    expect(r.imageCount).toBe(3)
+    expect(r.mediaType).toBe('image')
+    expect(r.overall).toBe('pass')
+    expect(r.steps.find((s) => s.key === 'content')?.detail).toContain('图片 3 张')
+  })
+
+  it('影视源正文是 m3u8 直链：按视频数判可用（可观看即兼容）', async () => {
+    const videoContent = 'https://v.example/a.m3u8\nhttps://v.example/b.mp4'
+    const deps = makeDeps({ content: vi.fn(async () => videoContent) })
+    const r = await runDeepTest(SOURCE, '海贼王', deps)
+
+    expect(r.videoCount).toBe(2)
+    expect(r.mediaType).toBe('video')
+    expect(r.overall).toBe('pass')
+    expect(r.ok).toBe(true)
+    expect(r.steps.find((s) => s.key === 'content')?.detail).toContain('视频 2 个')
+  })
+
+  it('影视源正文是 <video>/<source> 标签：按视频数判可用', async () => {
+    const html = '<video controls><source src="https://v.example/c.m3u8"></video>'
+    const deps = makeDeps({ content: vi.fn(async () => html) })
+    const r = await runDeepTest(SOURCE, '海贼王', deps)
+
+    expect(r.videoCount).toBe(1)
+    expect(r.mediaType).toBe('video')
+    expect(r.overall).toBe('pass')
+  })
+
+  it('纯文本正文：标记 mediaType=text，不误报图片/视频', async () => {
+    const deps = makeDeps()
+    const r = await runDeepTest(SOURCE, '斗破苍穹', deps)
+    expect(r.mediaType).toBe('text')
+    expect(r.imageCount).toBe(0)
+    expect(r.videoCount).toBe(0)
+  })
+
+  it('有声源正文是音频直链：按音频判可用', async () => {
+    const deps = makeDeps({ content: vi.fn(async () => '播放直链：https://a.example/1.mp3') })
+    const r = await runDeepTest(SOURCE, '斗破苍穹', deps)
+
+    expect(r.mediaType).toBe('audio')
+    expect(r.audioCount).toBe(1)
+    expect(r.overall).toBe('pass')
+    expect(r.steps.find((s) => s.key === 'content')?.detail).toContain('音频 1 个')
+  })
+
+  it('影视源正文只有播放页链接（非媒体直链）：记 warn 提示人工确认，不误判为正文', async () => {
+    const deps = makeDeps({ content: vi.fn(async () => 'http://23.225.142.42/vodplay/12345-1-1.html') })
+    const r = await runDeepTest(SOURCE, '海贼王', deps)
+
+    const step = r.steps.find((s) => s.key === 'content')
+    expect(step?.status).toBe('warn')
+    expect(step?.detail).toContain('播放页链接')
+    expect(r.mediaType).toBe('text')
+    expect(r.ok).toBe(true)
+  })
 })

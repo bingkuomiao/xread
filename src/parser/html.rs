@@ -78,17 +78,17 @@ fn legado_to_css(selector: &str) -> String {
         return selector.to_string();
     }
 
-    // Default: treat as class if it doesn't look like a tag
+    // Default: letter-leading selector.
+    // 修复：带空格的字母开头选择器（如 "div.all-book-list ul li"、"ul#list1 li a"）
+    // 是标准 CSS 后代选择器，必须原样返回。旧实现把每个 token 都当成 class 拼成
+    // ".div.all-book-list.ul.li"，导致这类选择器匹配 0 个元素（发现页内容为空、
+    // 目录解析 0 章的根因）。单裸词（如 "a"）同样原样返回，保持 tag/索引语义。
     if selector
         .chars()
         .next()
         .map(|c| c.is_alphabetic())
         .unwrap_or(false)
     {
-        let parts: Vec<&str> = selector.split_whitespace().collect();
-        if parts.len() > 1 {
-            return format!(".{}", parts.join("."));
-        }
         return selector.to_string();
     }
 
@@ -771,6 +771,42 @@ mod tests {
         assert_eq!(legado_to_css("class.test"), ".test");
         assert_eq!(legado_to_css("id.main"), "#main");
         assert_eq!(legado_to_css("tag.div"), "div");
+    }
+
+    #[test]
+    fn test_legado_to_css_descendant_selector() {
+        // 字母开头的空格后代选择器是标准 CSS，必须原样返回，不能被误拼成多个 class
+        assert_eq!(
+            legado_to_css("div.all-book-list ul li"),
+            "div.all-book-list ul li"
+        );
+        assert_eq!(legado_to_css("ul#list1 li a"), "ul#list1 li a");
+        assert_eq!(legado_to_css("h3 a"), "h3 a");
+        // 单个裸词保持原样（tag 名 / 索引 base 语义不变）
+        assert_eq!(legado_to_css("a"), "a");
+        // class./id./tag. 前缀行为不变
+        assert_eq!(legado_to_css("class.mod block"), ".mod.block");
+        assert_eq!(legado_to_css("id.main"), "#main");
+        assert_eq!(legado_to_css("tag.div"), "div");
+    }
+
+    #[test]
+    fn test_select_list_descendant_selector() {
+        // 回归验证：字母开头的后代选择器能正确解析出元素（此前返回 0）
+        let doc = parse_document(
+            r#"<div class="all-book-list"><ul>
+               <li><a class="line-height-200" href="/book/1">书1</a></li>
+               <li><a class="line-height-200" href="/book/2">书2</a></li>
+               </ul></div>"#,
+        );
+        assert_eq!(select_list(&doc, "div.all-book-list ul li").len(), 2);
+        assert_eq!(select_list(&doc, ".all-book-list li").len(), 2);
+
+        let doc2 = parse_document(
+            r#"<ul id="list1"><li><a href="/read/1">章1</a></li><li><a href="/read/2">章2</a></li></ul>"#,
+        );
+        assert_eq!(select_list(&doc2, "ul#list1 li a").len(), 2);
+        assert_eq!(select_list(&doc2, "#list1 li a").len(), 2);
     }
 
     #[test]

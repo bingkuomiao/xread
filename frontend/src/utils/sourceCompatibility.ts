@@ -38,6 +38,20 @@ export interface CompatSummary {
   total: number
 }
 
+// ─── 人工确认兼容标记 ───────────────────────────────────────────────
+// 静态检测只能猜（媒体分组、缺 imageStyle、缺目录等），但用户实测能看就是能看。
+// 「兼容选中」把该标记写进 bookSourceGroup，检测与列表都以它为准，避免
+// 「点了兼容，检测里还不兼容」的割裂。
+export const COMPAT_OK_GROUP = '已兼容'
+
+/** 分组串里是否带「已兼容」标记（按 /[,;；、]/ 切分，与筛选口径一致）。 */
+export function hasCompatMark(group: string | undefined | null): boolean {
+  return (group || '')
+    .split(/[,;；、]/)
+    .map((s) => s.trim())
+    .includes(COMPAT_OK_GROUP)
+}
+
 // js.rs 中 java_obj.set(...) 实际实现的方法（+ shim 补的 getAppVariant）
 const JAVA_IMPL = new Set([
   'aesBase64DecodeToString', 'ajax', 'androidId', 'base64Decode',
@@ -123,6 +137,16 @@ export function checkSourceCompatibility(
   source: BookSource | Record<string, unknown>,
 ): CompatResult {
   const src = asRecord(source)
+  const group = str(src.bookSourceGroup)
+  // 人工「确认兼容」优先：用户点过「兼容选中」后，不再用启发式规则推翻他的判断。
+  // 静态扫描本质是猜测（媒体分组、缺 imageStyle 等），用户实测能看就必须判兼容。
+  if (hasCompatMark(group)) {
+    return {
+      level: 'A',
+      issues: [],
+      note: '已手动确认兼容：按你的判断跳过静态启发式检测',
+    }
+  }
   const blob = blobOf(src)
   const issues: CompatIssue[] = []
   const push = (issue: CompatIssue) => issues.push(issue)
@@ -210,7 +234,6 @@ export function checkSourceCompatibility(
       level: 'B',
     })
   }
-  const group = str(src.bookSourceGroup)
   const isMediaGroup = /漫画|影视|有声|音乐|短剧|大人/.test(group)
   // 正文规则对象：content 是实际规则串，imageStyle 是「正文内图片布局」字段。
   // flatten() 只取 object 的值会丢掉键名，故 imageStyle 必须直接读字段。
@@ -223,20 +246,28 @@ export function checkSourceCompatibility(
   const imageStyleReal =
     imageStyleRaw !== '' && imageStyleRaw !== '0' && imageStyleRaw.toLowerCase() !== 'none'
   const hasImgMarker = /<img|imageDecode/i.test(contentStr)
-  // 是否「图片/非文本源」：需有明确信号——显式图片类型、媒体分组、或正文产出图片。
+  // 视频渲染路径：正文产出 <video>/播放器地址（m3u8/mp4/flv 等）。影视类源正文
+  // 往往是播放页 HTML 或直链，既没有 <img> 也不配 imageStyle，旧逻辑会误判「非文本源」。
+  const hasVideoMarker = /<video\b|<source\b|\.m3u8|\.mp4|\.flv|\.mkv|player\.html|videojs/i.test(contentStr)
+  // 是否「图片/视频/非文本源」：需有明确信号——显式图片/视频类型、媒体分组、或正文产出媒体。
+  // bookSourceType：2=漫画、4=影视（Legado 约定），两者都是媒体源。
   // 单凭 imageStyle 字段存在不足以判定（文本源也常带该字段，且 "0" 表示未配置）。
-  const isImageSource =
-    src.bookSourceType === 2 ||
+  const isImageType = src.bookSourceType === 2
+  const isVideoType = src.bookSourceType === 4
+  const isMediaSource =
+    isImageType ||
+    isVideoType ||
     isMediaGroup ||
-    hasImgMarker
-  // 已验证的「图片渲染路径」：正文含 <img>/imageDecode，或配置了真实 imageStyle。
+    hasImgMarker ||
+    hasVideoMarker
+  // 已验证的「媒体渲染路径」：正文含 <img>/imageDecode/视频地址，或配置了真实 imageStyle。
   // 命中即视为已知可用渲染路径，判为兼容，不再标「需人工确认」。
-  const imageRenderPath = hasImgMarker || imageStyleReal
-  if (isImageSource && !imageRenderPath) {
+  const mediaRenderPath = hasImgMarker || hasVideoMarker || imageStyleReal
+  if (isMediaSource && !mediaRenderPath) {
     push({
       code: 'NON_TEXT',
-      label: '疑似图片/非文本源',
-      detail: 'XRead 正文链路面向文本小说，该源被识别为图片/媒体源（图片类型或媒体分组），但正文未检出 <img>/imageDecode、也未配置真实 imageStyle，渲染路径不明，需人工确认是否可用。',
+      label: '疑似图片/视频/非文本源',
+      detail: '该源被识别为图片/影视/媒体源（图片类型或媒体分组），但正文规则里未检出 <img>/imageDecode、视频地址（m3u8/mp4/<video>），也未配置真实 imageStyle，渲染路径不明，需人工确认；确认可看后可在书源管理页点「兼容选中」。',
       level: 'B',
     })
   }
@@ -246,17 +277,28 @@ export function checkSourceCompatibility(
     : issues.length
       ? 'B'
       : 'A'
-  // 已识别为「兼容」的漫画/图片源：给出更贴切的小结，避免显示通用的小说措辞
+  // 已识别为「兼容」的媒体源：给出更贴切的小结，避免显示通用的小说措辞
+  const mediaKind =
+    isVideoType
+      ? '视频源'
+      : isImageType || /漫画/.test(group)
+        ? '漫画/图片源'
+        : hasVideoMarker && !hasImgMarker
+          ? '视频源'
+          : hasImgMarker && !hasVideoMarker
+            ? '图片源'
+            : '图片/视频源'
   const note =
-    level === 'A' && isImageSource && imageRenderPath
-      ? '漫画/图片源：正文含 <img>/imageDecode 或已配置 imageStyle，已知图片渲染路径可用'
+    level === 'A' && isMediaSource && mediaRenderPath
+      ? `${mediaKind}：正文含媒体标签/地址或已配置 imageStyle，媒体渲染路径可用`
       : undefined
   return { level, issues, note }
 }
 
 /**
  * 判断是否为漫画/图片类书源（用于深度测试时自动切换为漫画关键词搜索）。
- * 三类信号任一命中即视为漫画源：bookSourceType=2、分组含「漫画」、正文规则含 imageStyle/<img。
+ * 信号任一命中即视为媒体源：bookSourceType=2(漫画)/4(影视)、分组含媒体词、
+ * 正文规则含 imageStyle/<img/视频地址。
  */
 export function isComicSource(
   source: BookSource | Record<string, unknown>,
@@ -271,9 +313,10 @@ export function isComicSource(
     imageStyleRaw !== '' && imageStyleRaw !== '0' && imageStyleRaw.toLowerCase() !== 'none'
   return (
     src.bookSourceType === 2 ||
+    src.bookSourceType === 4 ||
     /漫画|影视|有声|音乐|短剧|大人/.test(group) ||
     imageStyleReal ||
-    /<img|imageDecode/i.test(str(contentObj.content))
+    /<img|imageDecode|<video\b|\.m3u8|\.mp4/i.test(str(contentObj.content))
   )
 }
 
@@ -331,5 +374,25 @@ export function applyDeepGroup(current: string, label: DeepGroupLabel): string {
   if (!hasMarker && !label) return current
   const kept = parts.filter((p) => !DEEP_GROUPS.includes(p))
   if (label) kept.push(label)
+  return kept.join(',')
+}
+
+/**
+ * 应用 / 移除人工「已兼容」标记：
+ * - on=true：去掉「需留意/不兼容」（已被人工确认覆盖），追加「已兼容」；
+ * - on=false：仅去掉「已兼容」，保留其余分组。
+ * 已是目标状态时原样返回，避免无谓写回与分隔符规范化。
+ */
+export function applyCompatMark(current: string, on: boolean): string {
+  const parts = current.split(/[,;；、]/).map((s) => s.trim()).filter(Boolean)
+  const hasOk = parts.includes(COMPAT_OK_GROUP)
+  if (!on && !hasOk) return current
+  if (on && hasOk) {
+    // 已有「已兼容」：仍需清掉可能残留的 需留意/不兼容
+    const cleaned = parts.filter((p) => !DEEP_GROUPS.includes(p))
+    return cleaned.length === parts.length ? current : cleaned.join(',')
+  }
+  const kept = parts.filter((p) => !DEEP_GROUPS.includes(p) && p !== COMPAT_OK_GROUP)
+  if (on) kept.push(COMPAT_OK_GROUP)
   return kept.join(',')
 }

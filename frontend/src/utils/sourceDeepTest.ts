@@ -1,4 +1,5 @@
 import type { SearchBook, Book, BookChapter } from '../types'
+import { parseMediaContent } from './mediaContent'
 
 // ─── 书源深度链路测试 ───────────────────────────────────────────────────
 // 现有「测试书源」只测搜索/发现两步，而兼容性问题（有目录没内容、目录退化
@@ -31,6 +32,12 @@ export interface DeepTestResult {
   contentLength?: number
   // 正文里的图片数量（漫画/图片源），用于把「图片 N 张」作为可用判据
   imageCount?: number
+  // 正文里的视频数量（影视源）：<video>/<source> 标签或 m3u8/mp4 等直链
+  videoCount?: number
+  // 正文里的音频数量（有声/音乐源）
+  audioCount?: number
+  // 正文形态：文本 / 图片 / 视频 / 音频。图片或媒体能取到即视为可正常阅读。
+  mediaType?: 'text' | 'image' | 'video' | 'audio'
 }
 
 export interface DeepTestDeps {
@@ -54,6 +61,29 @@ const STEP_LABELS: Record<DeepStepKey, string> = {
   info: '详情',
   toc: '目录',
   content: '正文',
+}
+
+// ─── 正文媒体识别 ─────────────────────────────────────────────────────
+// 图片/视频源的正文各不相同：漫画常是 <img> 拼接或图片 URL 列表，影视源是
+// <video>/<source> 标签或 m3u8/mp4 直链。只要取到媒体就说明正文链路通了，
+// 不该再按「纯文本长度」判失败。
+const IMG_URL_RE = /https?:\/\/[^\s"'<>]+\.(?:jpe?g|png|webp|gif|bmp|avif)(?:\?[^\s"'<>]*)?/gi
+const VIDEO_URL_RE = /https?:\/\/[^\s"'<>]+\.(?:m3u8|mp4|flv|mkv|m4v|mov|avi)(?:\?[^\s"'<>]*)?/gi
+const IMG_SRC_RE = /<img\b[^>]*\bsrc\s*=\s*["']?([^"'\s>]+)/gi
+const VIDEO_SRC_RE = /<(?:video|source)\b[^>]*\bsrc\s*=\s*["']?([^"'\s>]+)/gi
+
+/** 统计正文里的图片/视频数量（同一地址只算一次，避免 <img src> 与 URL 重复计数）。 */
+export function countMedia(content: string): { images: number; videos: number } {
+  const images = new Set<string>()
+  const videos = new Set<string>()
+  for (const m of content.matchAll(IMG_SRC_RE)) images.add(m[1])
+  for (const m of content.matchAll(IMG_URL_RE)) images.add(m[0])
+  for (const m of content.matchAll(VIDEO_SRC_RE)) videos.add(m[1])
+  for (const m of content.matchAll(VIDEO_URL_RE)) videos.add(m[0])
+  // 带标签但没写 src（用 data-src / JS 注入）时，按标签数兜底
+  const imgTagCount = images.size ? 0 : (content.match(/<img\b/gi) || []).length
+  const videoTagCount = videos.size ? 0 : (content.match(/<video\b/gi) || []).length
+  return { images: images.size + imgTagCount, videos: videos.size + videoTagCount }
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, signal?: AbortSignal): Promise<T> {
@@ -188,15 +218,38 @@ export async function runDeepTest(
   }
   const content = (s4.value ?? '').trim()
   result.contentLength = content.length
-  const imgCount = (content.match(/<img/gi) || []).length
-  result.imageCount = imgCount
-  if (imgCount > 0) {
-    // 漫画/图片源：正文是 <img> 标签，按图片数判可用，不卡正文长度
-    push('content', 'pass', `图片 ${imgCount} 张`, s4.ms)
+  const counted = countMedia(content)
+  // 与阅读器保持一致：parseMediaContent 能识别的直链（含 mime_type=video、
+  // 特殊域名等）就是「能播」。它只返回最后一条链接，按 1 个记。
+  const playable = parseMediaContent(content)
+  const images = counted.images
+  const videos = counted.videos || (playable?.kind === 'video' ? 1 : 0)
+  const audios = playable?.kind === 'audio' ? 1 : 0
+  result.imageCount = images
+  result.videoCount = videos
+  result.audioCount = audios
+  if (images > 0) {
+    // 漫画/图片源：正文是 <img> 或图片地址，按图片数判可用，不卡正文长度
+    result.mediaType = 'image'
+    push('content', 'pass', `图片 ${images} 张`, s4.ms)
+  } else if (videos > 0) {
+    // 影视源：正文是 <video>/<source> 或 m3u8/mp4 直链，能取到播放地址即可观看
+    result.mediaType = 'video'
+    push('content', 'pass', `视频 ${videos} 个`, s4.ms)
+  } else if (audios > 0) {
+    // 有声/音乐源：正文是音频直链，能播放即视为可用
+    result.mediaType = 'audio'
+    push('content', 'pass', `音频 ${audios} 个`, s4.ms)
   } else if (content.length < minContent) {
     push('content', 'fail', '正文为空或过短（「有目录没内容」）', s4.ms)
     return finish('fail')
+  } else if (/^https?:\/\/\S+$/i.test(content.replace(/\s+/g, ''))) {
+    // 影视源常见「正文 = 播放页地址」：不是可直连的媒体，阅读器里只会显示一串链接。
+    // 不判失败（页面本身可能可播），但明确提示需人工确认。
+    result.mediaType = 'text'
+    push('content', 'warn', '正文仅含播放页链接、非可播放媒体直链，需人工确认是否能看', s4.ms)
   } else {
+    result.mediaType = 'text'
     push('content', 'pass', `正文 ${content.length} 字`, s4.ms)
   }
 

@@ -57,7 +57,8 @@
               </div>
               <p class="hint">
                 兼容：规则语法全部受支持 · 需留意：有风险但通常仍可用 · 不兼容：硬缺口基本读不了。
-                漫画/图片源归入「需留意」需人工确认，不直接判不兼容。
+                图片/影视源若能取到图片或播放地址即判兼容；无法静态确认的会归入「需留意」，
+                实测可看后在书源管理页点「兼容选中」即可人工确认。
               </p>
             </section>
 
@@ -85,7 +86,8 @@
             </section>
             <p class="toolbar-hint">
               选概览卡片或下方标签可只测某类，选「全部」则测全部。每测完一个即按静态等级写入分组（不兼容/需留意/兼容清除），可在书源管理页按分组处理；
-              无匹配记「跳过」可换关键词重试，漫画源自动用漫画关键词。停止或关闭本页会立即停止，已完成的照常标记。
+              无匹配记「跳过」可换关键词重试，漫画/影视源自动用媒体关键词。正文会识别文本、图片与视频：取到图片或播放地址即视为可正常阅读。
+              停止或关闭本页会立即停止，已完成的照常标记。
             </p>
 
             <!-- 筛选 -->
@@ -153,6 +155,9 @@
                   </span>
                   <span class="overall" :class="overallClass(row.source.bookSourceUrl)">
                     {{ overallText(row.source.bookSourceUrl) }}
+                  </span>
+                  <span v-if="mediaNote(row.source.bookSourceUrl)" class="media-note">
+                    {{ mediaNote(row.source.bookSourceUrl) }}
                   </span>
                 </div>
               </div>
@@ -334,6 +339,15 @@ function overallClass(url: string): string {
   const r = deepResults.value[url]
   return r ? 'step-' + r.overall : ''
 }
+/** 图片/视频/音频源的实测结论（文本源返回空串，不额外占位）。 */
+function mediaNote(url: string): string {
+  const r = deepResults.value[url]
+  if (!r) return ''
+  if (r.mediaType === 'image') return `图片源：正文取到 ${r.imageCount ?? 0} 张图片，可按图片阅读`
+  if (r.mediaType === 'video') return `视频源：正文取到 ${r.videoCount ?? 0} 个播放地址，可按视频观看`
+  if (r.mediaType === 'audio') return '音频源：正文取到音频直链，可播放收听'
+  return ''
+}
 function toggleLevel(lv: CompatLevel) {
   filterLevel.value = filterLevel.value === lv ? 'ALL' : lv
 }
@@ -502,6 +516,13 @@ watch(
     loadSources()
   },
 )
+
+// 书源管理页点「兼容选中 / 取消兼容」会写回分组并自增版本号：检测页开着时
+// 立即重新拉库，等级随之刷新（人工确认 → 判兼容），不再停留在旧的「不兼容」。
+// 批量测试期间跳过，避免每个源写回都触发一次重载。
+watch(() => appStore.sourceGroupVersion, () => {
+  if (props.modelValue && !loading.value && !batchTesting.value) loadSources()
+})
 </script>
 
 <style scoped>
@@ -686,6 +707,14 @@ watch(
 .step-fail { background: rgba(245, 34, 45, 0.1); border-color: rgba(245, 34, 45, 0.3); color: var(--color-danger); }
 .step-skip { background: var(--color-bg-sunken); }
 .overall { font-weight: 600; }
+.media-note {
+  font-size: 11px;
+  color: var(--color-success);
+  background: color-mix(in srgb, var(--color-success) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--color-success) 28%, transparent);
+  border-radius: var(--radius-full);
+  padding: 3px 8px;
+}
 .empty, .state-hint { padding: var(--space-8); text-align: center; color: var(--color-text-tertiary); font-size: 13px; }
 .state-hint.error { color: var(--color-danger); display: flex; flex-direction: column; align-items: center; gap: var(--space-3); }
 

@@ -1,5 +1,5 @@
 import type { BookSource, RssSource } from '../types'
-import { DEEP_GROUP_BAD, DEEP_GROUP_WARN } from './sourceCompatibility'
+import { COMPAT_OK_GROUP, DEEP_GROUP_BAD, DEEP_GROUP_WARN } from './sourceCompatibility'
 
 export function getVisibleSelection<T>(
   visibleItems: T[],
@@ -39,18 +39,20 @@ export interface BookSourceGroupOption {
   value: string
   label: string
   count: number
-  tone: 'bad' | 'warn' | null
+  tone: 'bad' | 'warn' | 'good' | null
   icon: string | null
   pinned: boolean
 }
 
-// 需要置顶、带数量、带醒目符号的三个标记分组，图标与名称一一对应、互不混用：
-// 「不兼容 / 需留意」由兼容检测按静态等级写回，「失效」由书源测试写回。
+// 需要置顶、带数量、带醒目符号的标记分组，图标与名称一一对应、互不混用：
+// 「不兼容 / 需留意」由兼容检测按静态等级写回，「失效」由书源测试写回，
+// 「已兼容」由用户点「兼容选中」人工确认。
 // 兼容检测常量直接复用 sourceCompatibility，避免魔法字符串漂移。
-const MARKED_GROUPS: { name: string; icon: string; tone: 'bad' | 'warn' }[] = [
+const MARKED_GROUPS: { name: string; icon: string; tone: 'bad' | 'warn' | 'good' }[] = [
   { name: DEEP_GROUP_BAD, icon: '⛔', tone: 'bad' },
   { name: DEEP_GROUP_WARN, icon: '⚠️', tone: 'warn' },
   { name: SOURCE_GROUP_INVALID, icon: '❌', tone: 'bad' },
+  { name: COMPAT_OK_GROUP, icon: '✅', tone: 'good' },
 ]
 
 /**

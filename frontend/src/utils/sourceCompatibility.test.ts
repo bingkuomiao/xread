@@ -5,7 +5,10 @@ import {
   deepTestLevelsFor,
   compatGroupLabelFor,
   applyDeepGroup,
+  applyCompatMark,
+  hasCompatMark,
   isComicSource,
+  COMPAT_OK_GROUP,
   DEEP_GROUP_WARN,
   DEEP_GROUP_BAD,
   type CompatResult,
@@ -177,6 +180,52 @@ describe('checkSourceCompatibility', () => {
     expect(codes(r)).toContain('NO_TOC')
   })
 
+  it('人工确认「已兼容」后直接判 A，不再被媒体分组启发式翻成「需留意」', () => {
+    // 回归：影视源点「兼容选中」写入「已兼容」后，检测页仍显示不兼容。
+    const s = plainSource()
+    s.bookSourceGroup = '影视,已兼容'
+    s.ruleContent = { content: '#play@html' }
+    const r = checkSourceCompatibility(s)
+    expect(r.level).toBe('A')
+    expect(r.issues).toEqual([])
+    expect(r.note).toContain('已手动确认兼容')
+  })
+
+  it('正文含视频地址（m3u8/mp4/<video>）的影视源判 A，并给出视频小结', () => {
+    for (const content of [
+      '<video src="{{$.url}}"></video>',
+      '<source src="https://v.example/a.m3u8">',
+      'https://v.example/b.mp4',
+    ]) {
+      const s = plainSource()
+      s.bookSourceGroup = '影视'
+      s.ruleContent = { content }
+      const r = checkSourceCompatibility(s)
+      expect(r.level, content).toBe('A')
+      expect(codes(r), content).not.toContain('NON_TEXT')
+      expect(r.note, content).toContain('视频源')
+    }
+  })
+
+  it('媒体分组但正文无任何媒体信号：仍判 B 并提示可人工确认', () => {
+    const s = plainSource()
+    s.bookSourceGroup = '影视'
+    s.ruleContent = { content: '#play@html' }
+    const r = checkSourceCompatibility(s)
+    expect(r.level).toBe('B')
+    expect(r.issues.find((i) => i.code === 'NON_TEXT')?.detail).toContain('兼容选中')
+  })
+
+  it('bookSourceType=4（影视）且正文产出播放地址判 A，小结为视频源', () => {
+    const s = plainSource()
+    s.bookSourceType = 4
+    s.bookSourceGroup = '🎬影视'
+    s.ruleContent = { content: '@js:return "https://v.example/a.m3u8"' }
+    const r = checkSourceCompatibility(s)
+    expect(r.level).toBe('A')
+    expect(r.note).toContain('视频源')
+  })
+
   it('同时有 C 与 B 问题时按 C 定级', () => {
     const s = plainSource()
     s.loginUrl = 'https://novel.example/login'
@@ -269,5 +318,32 @@ describe('applyDeepGroup', () => {
     expect(applyDeepGroup('漫画;小说、精品', DEEP_GROUP_BAD)).toBe('漫画,小说,精品,不兼容')
     expect(applyDeepGroup('漫画;小说', null)).toBe('漫画;小说')
     expect(applyDeepGroup('', null)).toBe('')
+  })
+})
+
+describe('applyCompatMark / hasCompatMark', () => {
+  it('标记兼容：清掉「需留意/不兼容」，追加「已兼容」', () => {
+    expect(applyCompatMark('影视,需留意', true)).toBe(`影视,${COMPAT_OK_GROUP}`)
+    expect(applyCompatMark('影视,不兼容', true)).toBe(`影视,${COMPAT_OK_GROUP}`)
+    expect(applyCompatMark('影视', true)).toBe(`影视,${COMPAT_OK_GROUP}`)
+  })
+
+  it('已带标记时不重复追加；已有标记但有残留旧标记时清理旧标记', () => {
+    expect(applyCompatMark(`影视,${COMPAT_OK_GROUP}`, true)).toBe(`影视,${COMPAT_OK_GROUP}`)
+    expect(applyCompatMark(`影视,${COMPAT_OK_GROUP},需留意`, true)).toBe(`影视,${COMPAT_OK_GROUP}`)
+  })
+
+  it('取消兼容只去掉「已兼容」，保留其余分组', () => {
+    expect(applyCompatMark(`影视,${COMPAT_OK_GROUP}`, false)).toBe('影视')
+    expect(applyCompatMark('影视', false)).toBe('影视')
+  })
+
+  it('hasCompatMark 兼容逗号/分号/顿号分隔', () => {
+    expect(hasCompatMark('影视,已兼容')).toBe(true)
+    expect(hasCompatMark('影视；已兼容')).toBe(true)
+    expect(hasCompatMark('已兼容')).toBe(true)
+    expect(hasCompatMark('影视')).toBe(false)
+    expect(hasCompatMark('')).toBe(false)
+    expect(hasCompatMark(undefined)).toBe(false)
   })
 })

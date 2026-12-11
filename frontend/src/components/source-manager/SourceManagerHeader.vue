@@ -22,6 +22,7 @@
       <button class="action-btn" :disabled="testing || total === 0" type="button" @click="$emit('test-sources')">
         {{ testing ? '测试中...' : '测试书源' }}
       </button>
+      <button class="action-btn" type="button" @click="$emit('generate-source')">书源生成</button>
       <button
         class="action-btn danger"
         :disabled="testing || invalidCount === 0"
@@ -57,6 +58,7 @@ defineEmits<{
   'import-local': []
   'open-subscriptions': []
   'test-sources': []
+  'generate-source': []
   'delete-invalid': []
   create: []
   close: []
