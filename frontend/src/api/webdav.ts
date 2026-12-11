@@ -19,6 +19,7 @@ export function getWebdavFileText(path: string) {
     params: { path },
     responseType: 'text',
     transformResponse: [(value) => value],
+    timeout: 600000,
   }).then((r) => r.data as unknown as string)
 }
 
@@ -26,6 +27,7 @@ export function getWebdavFileBlob(path: string) {
   return http.get<Blob>('/getWebdavFile', {
     params: { path },
     responseType: 'blob',
+    timeout: 600000,
   }).then((r) => r.data)
 }
 
@@ -44,6 +46,7 @@ export function uploadFilesToWebdav(files: Array<{ file: Blob; name: string }>, 
     headers: {
       'Content-Type': 'multipart/form-data',
     },
+    timeout: 600000,
   }).then((r) => r.data)
 }
 

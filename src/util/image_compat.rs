@@ -87,15 +87,16 @@ pub async fn transcode_to_jpeg_if_needed(
             (jpeg, "image/jpeg".to_string(), true)
         }
         Ok(Err(e)) => {
-            tracing::warn!("cover image transcode failed, falling back to original: {}", e);
+            // 转码失败已回退原图，功能不受影响；属于预期降级，降为 debug 避免噪音。
+            tracing::debug!("cover image transcode failed, falling back to original: {}", e);
             (data, mime, false)
         }
         Ok(Ok(_)) => {
-            tracing::warn!("cover image transcode produced non-JPEG output, falling back");
+            tracing::debug!("cover image transcode produced non-JPEG output, falling back");
             (data, mime, false)
         }
         Err(e) => {
-            tracing::warn!("cover image transcode task failed: {}", e);
+            tracing::debug!("cover image transcode task failed: {}", e);
             (data, mime, false)
         }
     }

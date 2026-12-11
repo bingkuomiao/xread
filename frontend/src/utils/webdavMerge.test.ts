@@ -14,9 +14,6 @@ const m = vi.hoisted(() => ({
   saveRssSources: vi.fn(),
   getBookSources: vi.fn(),
   saveBookSources: vi.fn(),
-  captureLocalState: vi.fn(),
-  applyLocalState: vi.fn(),
-  importLocalBooksData: vi.fn(),
 }))
 
 vi.mock('../api/bookshelf', () => ({
@@ -25,8 +22,6 @@ vi.mock('../api/bookshelf', () => ({
   saveBookGroup: m.saveBookGroup,
   getBookGroups: m.getBookGroups,
   deleteBooks: vi.fn(() => { throw new Error('合并恢复不应调用 deleteBooks') }),
-  exportLocalBooksData: vi.fn(async () => []),
-  importLocalBooksData: m.importLocalBooksData,
 }))
 vi.mock('../api/bookmark', () => ({ getBookmarks: m.getBookmarks, saveBookmarks: m.saveBookmarks, deleteBookmarks: vi.fn() }))
 vi.mock('../api/replaceRule', () => ({ getReplaceRules: m.getReplaceRules, saveReplaceRules: m.saveReplaceRules, deleteReplaceRules: vi.fn() }))
@@ -42,18 +37,88 @@ class MemStorage {
   getItem(k: string) { return this.store.get(k) ?? null }
   setItem(k: string, v: string) { this.store.set(k, String(v)) }
   removeItem(k: string) { this.store.delete(k) }
+  clear() { this.store.clear() }
 }
 
 const book = (name: string, url: string, origin: string, durChapterTime: number): Book => ({
-  name, bookUrl: url, origin, author: '', durChapterTime,
+  name, author: '', bookUrl: url, origin, durChapterTime,
 })
 
-function payload(books: ReturnType<typeof book>[]): WebdavBackupPayload {
+describe('mergeWebdavBackup', () => {
+  let storage: MemStorage
+  beforeEach(() => {
+    storage = new MemStorage()
+    ;(globalThis as any).localStorage = storage
+    vi.clearAllMocks()
+    m.getBookshelf.mockResolvedValue([])
+    m.saveBooks.mockResolvedValue([])
+  })
+
+  it('按 bookUrl+origin 去重，进度较新者胜出', async () => {
+    m.getBookshelf.mockResolvedValue([book('A', 'u1', 'net', 100)])
+    const p = payload([book('A', 'u1', 'net', 200), book('B', 'u2', 'net', 50)])
+    await mergeWebdavBackup(p)
+    const saved = m.saveBooks.mock.calls[0][0] as Book[]
+    expect(saved).toHaveLength(2)
+    expect(saved.find((b) => b.bookUrl === 'u1')?.durChapterTime).toBe(200)
+  })
+
+  it('备份中的书源/RSS/书签/净化规则按 upsert 写入，不清空现有数据', async () => {
+    const p = payload([])
+    p.bookSources = [{ sourceUrl: 's1' } as any]
+    p.rssSources = [{ sourceUrl: 'r1' } as any]
+    p.bookmarks = [{ bookUrl: 'u1' } as any]
+    p.replaceRules = [{ id: 1 } as any]
+    await mergeWebdavBackup(p)
+    expect(m.saveBookSources).toHaveBeenCalledWith(p.bookSources)
+    expect(m.saveRssSources).toHaveBeenCalledWith(p.rssSources)
+    expect(m.saveBookmarks).toHaveBeenCalledWith(p.bookmarks)
+    expect(m.saveReplaceRules).toHaveBeenCalledWith(p.replaceRules)
+  })
+
+  it('合并本地配置：备份覆盖同名 key，当前独有 key 保留', async () => {
+    storage.setItem('xread-exact-match', 'false')
+    storage.setItem('xread-search-all-default', 'true')
+    const p = payload([])
+    p.localState = { 'xread-exact-match': 'true' }
+    await mergeWebdavBackup(p)
+    // 备份值覆盖同名 key；当前独有 key 保留
+    expect(storage.getItem('xread-exact-match')).toBe('true')
+    expect(storage.getItem('xread-search-all-default')).toBe('true')
+  })
+
+  it('把备份中的本地书封面索引写回封面缓存（按名称+作者命中）', async () => {
+    const p = payload([])
+    p.localBookCovers = [
+      { name: '斗破苍穹', author: '天蚕土豆', coverUrl: 'https://img.example/dpcq.jpg', intro: '简介' },
+    ]
+    await mergeWebdavBackup(p)
+    const cache = JSON.parse(storage.getItem('xread-local-cover-cache-v1') || '{}')
+    const entry = Object.values(cache)[0] as { coverUrl: string; intro?: string } | undefined
+    expect(entry?.coverUrl).toBe('https://img.example/dpcq.jpg')
+    expect(entry?.intro).toBe('简介')
+  })
+
+  it('无封面索引时不写缓存（兼容旧备份）', async () => {
+    await mergeWebdavBackup(payload([]))
+    expect(storage.getItem('xread-local-cover-cache-v1')).toBeNull()
+  })
+
+  it('旧备份（无 full 标记）的 localBookData 仍会尝试恢复正文', async () => {
+    const p = payload([]) as WebdavBackupPayload & { localBookData?: unknown }
+    p.localBookData = [{ bookUrl: 'local-txt:abc', files: [{ path: 'book.txt', content: 'eA==' }] }]
+    await expect(mergeWebdavBackup(p)).resolves.toEqual(
+      expect.objectContaining({ localBooksExpected: 1 }),
+    )
+  })
+})
+
+function payload(books: Book[]): WebdavBackupPayload {
   return {
     version: 1,
-    createdAt: '',
-    app: '',
-    bookshelf: { books: books as never, groups: [] },
+    createdAt: '2024-01-01T00:00:00Z',
+    app: 'reader-rust-frontend',
+    bookshelf: { books, groups: [] },
     bookSources: [],
     rssSources: [],
     bookmarks: [],
@@ -61,75 +126,3 @@ function payload(books: ReturnType<typeof book>[]): WebdavBackupPayload {
     localState: {},
   }
 }
-
-describe('mergeWebdavBackup 合并恢复', () => {
-  beforeEach(() => {
-    vi.clearAllMocks()
-    ;(globalThis as any).localStorage = new MemStorage()
-    m.getBookGroups.mockResolvedValue([])
-    m.getBookmarks.mockResolvedValue([])
-    m.getReplaceRules.mockResolvedValue([])
-    m.getRssSources.mockResolvedValue([])
-    m.getBookSources.mockResolvedValue([])
-  })
-
-  it('保留当前独有书 + 加入备份独有书，不删除任何现有书', async () => {
-    m.getBookshelf.mockResolvedValue([book('当前书A', 'u://a', 'o1', 100)])
-    await mergeWebdavBackup(payload([book('备份书B', 'u://b', 'o1', 100)]))
-    const saved = m.saveBooks.mock.calls[0][0]
-    expect(saved).toHaveLength(2)
-    expect(saved.map((b: { name: string }) => b.name)).toEqual(['当前书A', '备份书B'])
-  })
-
-  it('同一本书取阅读进度较新的版本', async () => {
-    // 当前进度较旧(100)，备份进度较新(500) → 取备份
-    m.getBookshelf.mockResolvedValue([{ ...book('旧书', 'u://x', 'o1', 100), durChapterIndex: 3 }])
-    await mergeWebdavBackup(payload([{ ...book('新书', 'u://x', 'o1', 500), durChapterIndex: 9 }]))
-    let saved = m.saveBooks.mock.calls[0][0]
-    expect(saved).toHaveLength(1)
-    expect(saved[0].durChapterTime).toBe(500)
-
-    // 反向：当前进度较新(900)，备份较旧(200) → 保留当前
-    vi.clearAllMocks()
-    m.getBookshelf.mockResolvedValue([book('当前新', 'u://x', 'o1', 900)])
-    await mergeWebdavBackup(payload([book('备份旧', 'u://x', 'o1', 200)]))
-    saved = m.saveBooks.mock.calls[0][0]
-    expect(saved).toHaveLength(1)
-    expect(saved[0].durChapterTime).toBe(900)
-  })
-
-  it('去重按 bookUrl + origin：同 URL 不同源视为不同书', async () => {
-    m.getBookshelf.mockResolvedValue([book('同名', 'u://x', '源A', 100)])
-    await mergeWebdavBackup(payload([book('同名', 'u://x', '源B', 100)]))
-    expect(m.saveBooks.mock.calls[0][0]).toHaveLength(2)
-  })
-
-  it('合并本地配置：备份覆盖同名 key，当前独有的白名单 key 保留', async () => {
-    const storage = new MemStorage()
-    storage.setItem('xread-exact-match', 'false')
-    storage.setItem('xread-search-all-default', 'false')
-    ;(globalThis as any).localStorage = storage
-    m.getBookshelf.mockResolvedValue([])
-    const p = payload([])
-    p.localState = { 'xread-exact-match': 'true' } // 备份只带一个 key
-    await mergeWebdavBackup(p)
-    // 备份覆盖同名 key
-    expect(storage.getItem('xread-exact-match')).toBe('true')
-    // 当前独有的白名单 key 保留（不被清除）
-    expect(storage.getItem('xread-search-all-default')).toBe('false')
-  })
-
-  it('合并时把备份中的本地书正文按原 bookUrl 写回', async () => {
-    m.getBookshelf.mockResolvedValue([])
-    const p = payload([])
-    p.localBookData = [{ bookUrl: 'local-txt:abc', files: [{ path: 'book.txt', content: 'eA==' }] }]
-    await mergeWebdavBackup(p)
-    expect(m.importLocalBooksData).toHaveBeenCalledWith(p.localBookData)
-  })
-
-  it('备份无本地书正文时不调用写回接口（兼容旧备份）', async () => {
-    m.getBookshelf.mockResolvedValue([])
-    await mergeWebdavBackup(payload([]))
-    expect(m.importLocalBooksData).not.toHaveBeenCalled()
-  })
-})

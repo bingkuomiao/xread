@@ -8,17 +8,38 @@
         <section class="webdav-modal">
           <header class="modal-header">
             <div>
-              <h2>服务器备份与文件管理</h2>
-              <p class="subtitle">将书架、书源、RSS、书签、净化规则和本地阅读配置备份到服务器</p>
+              <h2>备份恢复与文件管理</h2>
+              <p class="subtitle">{{ locationSubtitle }}</p>
             </div>
-            <button class="icon-btn" @click="close" aria-label="关闭">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M18 6 6 18M6 6l12 12" />
-              </svg>
-            </button>
+            <div class="header-actions">
+              <span v-if="locationAvailable" class="auto-mark" :class="{ on: autoBackupEnabled }">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M12 7v5l3 2" />
+                </svg>
+                <span>定时备份{{ autoBackupEnabled ? '已开启' : '未开启' }}</span>
+              </span>
+              <button class="icon-btn" @click="close" aria-label="关闭">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M18 6 6 18M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
           </header>
 
-          <div v-if="!webdavAvailable" class="notice warning">
+          <div class="location-switch" role="tablist" aria-label="备份位置">
+            <button
+              v-for="option in BACKUP_LOCATION_OPTIONS"
+              :key="option.value"
+              role="tab"
+              :aria-selected="backupLocation === option.value"
+              :class="['location-tab', { active: backupLocation === option.value }]"
+              :disabled="working || loading"
+              @click="switchLocation(option.value)"
+            >{{ option.label }}</button>
+          </div>
+
+          <div v-if="!locationAvailable" class="notice warning">
             <strong>{{ unavailableTitle }}</strong>
             <span>{{ unavailableMessage }}</span>
           </div>
@@ -59,6 +80,10 @@
               <span class="path-label">当前目录</span>
               <code>{{ currentPath }}</code>
             </div>
+
+            <p class="backup-hint">
+              备份文件包含书源登录凭据、Cookie 与阅读配置等敏感信息，请妥善保管，不要随意分享或上传至公开位置。
+            </p>
 
             <div v-if="creatingFolder" class="create-folder-bar">
               <input
@@ -160,25 +185,35 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { useAppStore } from '../stores/app'
 import {
-  createWebdavFolder,
-  deleteWebdavFile,
-  deleteWebdavFileList,
-  getWebdavFileBlob,
-  getWebdavFileList,
-  getWebdavFileText,
-  type WebdavFileEntry,
-  uploadFilesToWebdav,
-  uploadTextToWebdav,
-} from '../api/webdav'
-import {
+  assertBackupSize,
+  createLocalDirBackupBundle,
   createWebdavBackupPayload,
   mergeWebdavBackup,
   parseWebdavBackup,
   restoreWebdavBackup,
   serializeWebdavBackup,
+  type RestoreFullAssetsResult,
 } from '../utils/webdavBackup'
+import { backupLocalBooksToLocal, LOCAL_BOOKS_BACKUP_DIR } from '../api/localBooksBackup'
+import {
+  BACKUP_LOCATION_OPTIONS,
+  createBackupFolder,
+  deleteBackupFile,
+  deleteBackupFiles,
+  listBackupFiles,
+  readBackupFileBlob,
+  readBackupFileText,
+  uploadBackupFiles,
+  uploadBackupText,
+  type BackupFileEntry,
+  type BackupLocation,
+} from '../utils/backupStorage'
+import { isAutoBackupEnabled, loadAutoBackupConfig } from '../utils/autoBackup'
 
-type EntryRow = WebdavFileEntry & { toParent?: boolean }
+// 备份恢复页可切换 WebDAV 服务器与本地目录两处；两处备份格式一致，共用同一套文件管理逻辑。
+const backupLocation = ref<BackupLocation>('webdav')
+
+type EntryRow = BackupFileEntry & { toParent?: boolean }
 
 const props = defineProps<{
   modelValue: boolean
@@ -211,28 +246,40 @@ const working = ref(false)
 const errorMessage = ref('')
 const creatingFolder = ref(false)
 const newFolderName = ref('')
+const autoBackupEnabled = ref(isAutoBackupEnabled(loadAutoBackupConfig()))
 
-const webdavAvailable = computed(() => {
+const locationSubtitle = computed(() =>
+  backupLocation.value === 'local'
+    ? '浏览本地目录中的备份文件，下载、上传、恢复或合并数据'
+    : '将书架、书源、RSS、书签、净化规则和本地阅读配置备份到服务器',
+)
+
+// 两处备份都写入服务器磁盘（WebDAV 远程目录 / 服务器本地目录），权限模型完全一致：
+// 安全模式要求登录且账号开启「服务器备份」；非安全模式没有账号体系，直接可用。
+const locationAvailable = computed(() => {
   if (!appStore.isSecureMode) return true
   return appStore.isLoggedIn && !!appStore.userInfo?.enableWebdav
 })
 
 const unavailableTitle = computed(() => {
   if (!appStore.isSecureMode) return ''
-  return appStore.isLoggedIn ? '当前账号尚未开启服务器备份' : '需要先登录后才能使用服务器备份'
+  return appStore.isLoggedIn ? '当前账号尚未开启服务器备份' : '需要先登录后才能使用备份恢复'
 })
 
 const unavailableMessage = computed(() => {
   if (!appStore.isSecureMode) return ''
-  return appStore.isLoggedIn
-    ? '请在用户管理中为当前账号开启服务器备份权限后再使用备份与恢复功能。'
-    : '登录后如果账号具备备份权限，就可以把数据备份到服务器并执行恢复。'
+  if (!appStore.isLoggedIn) {
+    return '登录后如果账号具备服务器备份权限，就可以把数据备份到服务器或本地目录并执行恢复。'
+  }
+  // WebDAV 与本地目录共用同一份权限文案，避免两个位置提示不一致。
+  return '请在用户管理中为当前账号开启服务器备份权限后再使用备份恢复功能。'
 })
 
 watch(
   () => props.modelValue,
   (visible) => {
-    if (visible && webdavAvailable.value) {
+    if (visible && locationAvailable.value) {
+      autoBackupEnabled.value = isAutoBackupEnabled(loadAutoBackupConfig())
       void loadFiles(currentPath.value)
     }
     if (!visible) {
@@ -243,6 +290,18 @@ watch(
     }
   },
 )
+
+/** 切换备份位置：重置路径与选择，重新拉取列表。 */
+function switchLocation(next: BackupLocation) {
+  if (next === backupLocation.value || working.value || loading.value) return
+  backupLocation.value = next
+  currentPath.value = '/'
+  selectedPaths.value = []
+  errorMessage.value = ''
+  creatingFolder.value = false
+  newFolderName.value = ''
+  if (locationAvailable.value) void loadFiles(currentPath.value)
+}
 
 function close() {
   emit('update:modelValue', false)
@@ -309,7 +368,7 @@ async function loadFiles(path = '/') {
   loading.value = true
   errorMessage.value = ''
   try {
-    const list = await getWebdavFileList(path)
+    const list = await listBackupFiles(backupLocation.value, path)
     currentPath.value = path
     selectedPaths.value = []
     const rows: EntryRow[] = path !== '/'
@@ -332,7 +391,7 @@ async function loadFiles(path = '/') {
     }))
     entries.value = rows
   } catch (error) {
-    errorMessage.value = (error as Error).message || '无法读取服务器备份文件列表'
+    errorMessage.value = (error as Error).message || (backupLocation.value === 'local' ? '无法读取本地目录备份文件列表' : '无法读取服务器备份文件列表')
     entries.value = []
   } finally {
     loading.value = false
@@ -373,7 +432,7 @@ async function submitCreateFolder() {
   }
   working.value = true
   try {
-    await createWebdavFolder(currentPath.value, name)
+    await createBackupFolder(backupLocation.value, currentPath.value, name)
     appStore.showToast('文件夹已创建', 'success')
     creatingFolder.value = false
     newFolderName.value = ''
@@ -391,11 +450,12 @@ async function handleUpload(event: Event) {
   if (!files.length) return
   working.value = true
   try {
-    await uploadFilesToWebdav(
+    await uploadBackupFiles(
+      backupLocation.value,
       files.map((file) => ({ file, name: file.name })),
       currentPath.value,
     )
-    appStore.showToast('文件已上传到服务器', 'success')
+    appStore.showToast('文件已上传', 'success')
     await loadFiles(currentPath.value)
   } catch (error) {
     appStore.showToast((error as Error).message || '上传失败', 'error')
@@ -408,20 +468,40 @@ async function handleUpload(event: Event) {
 function buildBackupFilename() {
   const now = new Date()
   const pad = (value: number) => String(value).padStart(2, '0')
-  return `reader-backup-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}.json`
+  // 毫秒后缀，避免与同秒触发的定时备份同名覆盖。
+  return `reader-backup-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}-${String(now.getMilliseconds()).padStart(3, '0')}.json`
 }
 
 async function createBackup() {
   working.value = true
   try {
-    const payload = await createWebdavBackupPayload()
-    await uploadTextToWebdav(
-      serializeWebdavBackup(payload),
-      buildBackupFilename(),
-      '/backups',
-    )
-    appStore.showToast('备份已保存到 /backups', 'success')
-    await loadFiles('/backups')
+    // WebDAV 保持轻量；本地目录为全量备份，但正文与封面不再 base64 塞进 JSON，
+    // 而是由后端作为真实文件落到本地书专用目录，JSON 只写一个目录引用。
+    // 这样本地书再大也不会被 95MB / 70MB / 48MB 上限截断，也就不会出现
+    // 「有 N 本本地书体积过大未包含正文」的残缺备份。
+    let content: string
+    let assets: { books: number; covers: number; skipped: number } | undefined
+    if (backupLocation.value === 'local') {
+      const bundle = await createLocalDirBackupBundle()
+      const r = await backupLocalBooksToLocal({ coverUrls: bundle.coverUrls })
+      assets = { books: r.books, covers: r.covers, skipped: r.skipped }
+      content = serializeWebdavBackup(bundle.payload)
+    } else {
+      content = serializeWebdavBackup(await createWebdavBackupPayload())
+    }
+    assertBackupSize(content)
+    // 写到当前浏览目录，和自动备份的可配置目录保持一致。
+    const target = currentPath.value || '/backups'
+    await uploadBackupText(backupLocation.value, content, buildBackupFilename(), target)
+    if (assets) {
+      appStore.showToast(
+        `备份已保存到 ${target}；本地书 ${assets.books} 本、封面 ${assets.covers} 张已存入 ${LOCAL_BOOKS_BACKUP_DIR}${assets.skipped ? `（跳过 ${assets.skipped} 项）` : ''}`,
+        assets.skipped ? 'warning' : 'success',
+      )
+    } else {
+      appStore.showToast(`备份已保存到 ${target}`, 'success')
+    }
+    await loadFiles(target)
   } catch (error) {
     appStore.showToast((error as Error).message || '备份失败', 'error')
   } finally {
@@ -429,10 +509,78 @@ async function createBackup() {
   }
 }
 
+/** 恢复前快照文件名：保留最近几次，误恢复时可再恢复回来。 */
+function buildPreRestoreFilename() {
+  const now = new Date()
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `reader-backup-prerestore-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}-${String(now.getMilliseconds()).padStart(3, '0')}.json`
+}
+
+/**
+ * 恢复是「先删后写」的破坏性操作，先留一份当前数据的轻量快照到同一备份位置。
+ * 用轻量而非全量：本地书原文件不会被恢复流程删除，快照只需保住书架元数据；
+ * 快照失败不阻断恢复，但会提示用户。
+ */
+async function createPreRestoreSnapshot(): Promise<boolean> {
+  try {
+    const payload = await createWebdavBackupPayload()
+    const content = serializeWebdavBackup(payload)
+    assertBackupSize(content)
+    await uploadBackupText(
+      backupLocation.value,
+      content,
+      buildPreRestoreFilename(),
+      currentPath.value || '/backups',
+    )
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 全量资源恢复不完整时给出一句可读提示；完整恢复返回空串。 */
+function restoreFullWarning(
+  res: RestoreFullAssetsResult | undefined,
+  opts: { localBooksDir?: string; isLocalLocation: boolean } = { isLocalLocation: false },
+): string {
+  if (!res) return ''
+  const parts: string[] = []
+  // 旧版内嵌式全量备份（正文/封面 base64 写在 JSON 里）
+  if (res.localBooksSkipped > 0) {
+    parts.push(`该备份未包含 ${res.localBooksSkipped} 本本地书的正文（备份时体积超限），需重新导入原文件`)
+  }
+  if (res.localBooksExpected > res.localBooksImported) {
+    parts.push(`本地书正文 ${res.localBooksImported}/${res.localBooksExpected}`)
+  }
+  if (res.coversExpected > res.coversImported) {
+    parts.push(`封面 ${res.coversImported}/${res.coversExpected}`)
+  }
+  // 新版目录式全量备份（正文/封面是本地书专用目录里的真实文件）
+  if (res.localDir) {
+    const d = res.localDir
+    if (d.error) {
+      parts.push(`本地书备份目录恢复失败：${d.error}`)
+    } else {
+      if (d.books < d.expectedBooks) {
+        parts.push(`本地书正文 ${d.books}/${d.expectedBooks} 本（专用目录里缺少部分书）`)
+      }
+      if (d.skipped > 0) parts.push(`跳过 ${d.skipped} 项`)
+    }
+  } else if (res.strippedLocalBooks > 0) {
+    // 目录式全量备份从 WebDAV 位置恢复：正文读不到，已主动不写入这些本地书条目，
+    // 避免书架上出现打不开的坏书。明确告知用户切换位置才能还原它们。
+    parts.push(`已跳过 ${res.strippedLocalBooks} 本本地书（正文在「本地目录」的专用目录，当前位置读不到，未写入书架以免出现打不开的书）；请切换到「本地目录」位置恢复这些书`)
+  } else if (opts.localBooksDir && !opts.isLocalLocation) {
+    parts.push(`该备份的本地书原文件存放在本地目录 ${opts.localBooksDir}，请切换到「本地目录」位置恢复才能一并还原`)
+  }
+  if (res.errors.length) parts.push(res.errors[0])
+  return parts.join('；')
+}
+
 async function downloadEntry(entry: EntryRow) {
   working.value = true
   try {
-    const blob = await getWebdavFileBlob(entry.path)
+    const blob = await readBackupFileBlob(backupLocation.value, entry.path)
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
@@ -452,7 +600,7 @@ async function removeEntry(entry: EntryRow) {
   if (!confirm(`确定删除 ${entry.name} 吗？`)) return
   working.value = true
   try {
-    await deleteWebdavFile(entry.path)
+    await deleteBackupFile(backupLocation.value, entry.path)
     appStore.showToast('文件已删除', 'success')
     await loadFiles(currentPath.value)
   } catch (error) {
@@ -467,7 +615,7 @@ async function removeSelected() {
   if (!confirm(`确定删除选中的 ${selectedPaths.value.length} 个项目吗？`)) return
   working.value = true
   try {
-    await deleteWebdavFileList(selectedPaths.value)
+    await deleteBackupFiles(backupLocation.value, selectedPaths.value)
     appStore.showToast('选中文件已删除', 'success')
     await loadFiles(currentPath.value)
   } catch (error) {
@@ -484,13 +632,25 @@ async function restoreBackup(entry: EntryRow) {
 
   working.value = true
   try {
-    const raw = await getWebdavFileText(entry.path)
+    const raw = await readBackupFileText(backupLocation.value, entry.path)
+    // 先解析再快照，避免文件损坏时做无用写入。
     const payload = parseWebdavBackup(raw)
-    await restoreWebdavBackup(payload)
-    appStore.showToast('恢复完成，正在刷新页面', 'success')
+    const snapshotOk = await createPreRestoreSnapshot()
+    const isLocalLocation = backupLocation.value === 'local'
+    const res = await restoreWebdavBackup(payload, { restoreLocalDir: isLocalLocation })
+    const warning = restoreFullWarning(res, { localBooksDir: payload.localBooksDir, isLocalLocation })
+    if (warning) {
+      appStore.showToast(`恢复完成，但部分资源未写回：${warning}`, 'warning', 6000)
+    } else {
+      appStore.showToast(
+        snapshotOk ? '恢复完成（已保留恢复前快照），正在刷新页面' : '恢复完成，正在刷新页面',
+        snapshotOk ? 'success' : 'warning',
+        4000,
+      )
+    }
     window.setTimeout(() => {
       window.location.reload()
-    }, 800)
+    }, 1600)
   } catch (error) {
     appStore.showToast((error as Error).message || '恢复失败', 'error')
     working.value = false
@@ -504,13 +664,19 @@ async function mergeBackup(entry: EntryRow) {
 
   working.value = true
   try {
-    const raw = await getWebdavFileText(entry.path)
+    const raw = await readBackupFileText(backupLocation.value, entry.path)
     const payload = parseWebdavBackup(raw)
-    await mergeWebdavBackup(payload)
-    appStore.showToast('合并完成，正在刷新页面', 'success')
+    const isLocalLocation = backupLocation.value === 'local'
+    const res = await mergeWebdavBackup(payload, { restoreLocalDir: isLocalLocation })
+    const warning = restoreFullWarning(res, { localBooksDir: payload.localBooksDir, isLocalLocation })
+    if (warning) {
+      appStore.showToast(`合并完成，但部分资源未写回：${warning}`, 'warning', 6000)
+    } else {
+      appStore.showToast('合并完成，正在刷新页面', 'success')
+    }
     window.setTimeout(() => {
       window.location.reload()
-    }, 800)
+    }, 1600)
   } catch (error) {
     appStore.showToast((error as Error).message || '合并失败', 'error')
     working.value = false
@@ -569,6 +735,13 @@ async function mergeBackup(entry: EntryRow) {
   font-size: var(--text-sm);
 }
 
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: none;
+}
+
 .icon-btn,
 .action-btn,
 .mini-btn,
@@ -595,6 +768,69 @@ async function mergeBackup(entry: EntryRow) {
 .icon-btn svg {
   width: 18px;
   height: 18px;
+}
+
+.location-switch {
+  display: flex;
+  gap: var(--space-1);
+  margin: var(--space-4) var(--space-6) 0;
+  padding: 4px;
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-sunken);
+}
+
+.location-tab {
+  flex: 1;
+  min-height: 38px;
+  border: none;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+  transition: all var(--duration-fast);
+}
+
+.location-tab.active {
+  background: var(--color-bg-elevated);
+  color: var(--color-primary);
+  box-shadow: var(--shadow-sm);
+}
+
+.location-tab:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.backup-hint {
+  margin: var(--space-2) var(--space-6) 0;
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+.auto-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: var(--color-bg-sunken);
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+.auto-mark.on {
+  background: color-mix(in srgb, var(--color-primary) 14%, transparent);
+  color: var(--color-primary);
+}
+
+.auto-mark svg {
+  width: 14px;
+  height: 14px;
 }
 
 .toolbar {

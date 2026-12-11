@@ -72,7 +72,12 @@
               书架管理
             </h3>
             <div class="btn-group vertical-grid">
-              <button class="action-btn" :disabled="localBookUploading || appStore.batchTask.kind === 'import'" @click="triggerImportBook">
+              <button
+                class="action-btn"
+                :disabled="!appStore.canImportLocalBooks || localBookUploading || appStore.batchTask.kind === 'import'"
+                :title="appStore.canImportLocalBooks ? '导入 TXT/EPUB 本地书' : '请在用户管理中为当前账号开启本地存储权限后再导入本地书'"
+                @click="triggerImportBook"
+              >
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16">
                   <path d="M12 3v12" />
                   <path d="m7 8 5-5 5 5" />
@@ -181,15 +186,23 @@
                 <path d="M7 10l5 5 5-5" />
                 <path d="M12 15V3" />
               </svg>
-              &#26381;&#21153;&#22120;&#22791;&#20221;
+              &#22791;&#20221;&#31649;&#29702;
             </h3>
             <div class="status-card">
               <span>{{ webdavStatusTitle }}</span>
               <small>{{ webdavStatusMessage }}</small>
             </div>
             <div class="btn-group">
-              <button class="action-btn" :disabled="!canOpenWebdav" @click="openWebdavManager">
-                &#22791;&#20221;&#19982;&#24674;&#22797;
+              <button class="action-btn" :disabled="!canOpenBackupManager" @click="openWebdavManager">
+                &#22791;&#20221;&#24674;&#22797;
+              </button>
+              <button
+                class="action-btn"
+                :disabled="!canOpenBackupManager"
+                :title="canOpenBackupManager && !canUseServerBackup ? '当前账号未开启服务器备份权限' : ''"
+                @click="openAutoBackupManager"
+              >
+                &#23450;&#26102;&#22791;&#20221;
               </button>
             </div>
           </section>
@@ -359,16 +372,27 @@ const passwordForm = reactive({
   confirmPassword: '',
 })
 
-const canOpenWebdav = computed(() => appStore.isLoggedIn && !!appStore.userInfo?.enableWebdav)
+// 非安全模式没有账号体系，备份恢复对本机开放；安全模式要求登录（权限不足时仍在弹窗内提示）。
+const canOpenBackupManager = computed(
+  () => !appStore.isSecureMode || (appStore.isLoggedIn && !!appStore.userInfo),
+)
+// 服务器备份权限：WebDAV 与本地目录备份共用（两者都写服务器磁盘）。
+const canUseServerBackup = computed(
+  () => !appStore.isSecureMode || !!appStore.userInfo?.enableWebdav,
+)
 const webdavStatusTitle = computed(() => {
+  if (!appStore.isSecureMode) return '备份恢复可用'
   if (!appStore.isLoggedIn) return '登录后可用'
-  return appStore.userInfo?.enableWebdav ? '当前账号已开启服务器备份' : '当前账号未开启服务器备份'
+  return appStore.userInfo?.enableWebdav
+    ? '服务器备份与本地目录均可使用'
+    : '当前账号未开启服务器备份'
 })
 const webdavStatusMessage = computed(() => {
-  if (!appStore.isLoggedIn) return '登录并具备备份权限后，可管理服务器中的备份文件。'
+  if (!appStore.isSecureMode) return '可在服务器备份与本地目录之间切换，管理备份文件并执行恢复。'
+  if (!appStore.isLoggedIn) return '登录后可在服务器备份与本地目录之间切换，管理备份文件并执行恢复。'
   return appStore.userInfo?.enableWebdav
-    ? '支持将数据备份到服务器、下载备份文件、上传备份文件并执行恢复。'
-    : '请在用户管理中为当前账号开启服务器备份权限。'
+    ? '支持在服务器备份与本地目录之间切换，下载、上传备份文件并执行恢复或合并。'
+    : '服务器备份与本地目录备份都写入服务器磁盘，请在用户管理中为当前账号开启服务器备份权限后再使用。'
 })
 const versionUpdateTitle = computed(() => {
   const info = appStore.versionUpdate
@@ -475,6 +499,11 @@ function openWebdavManager() {
   appStore.showWebdavManager = true
 }
 
+function openAutoBackupManager() {
+  close()
+  appStore.showAutoBackupManager = true
+}
+
 function setTheme(t: 'light' | 'dark') {
   appStore.setTheme(t)
 }
@@ -506,6 +535,10 @@ async function handleDismissVersionUpdate() {
 }
 
 async function triggerImportBook() {
+  if (!appStore.canImportLocalBooks) {
+    appStore.showToast('当前账号未开启本地存储权限，无法导入本地书', 'error')
+    return
+  }
   close()
   if (router.currentRoute.value.path !== '/') {
     await router.push('/')

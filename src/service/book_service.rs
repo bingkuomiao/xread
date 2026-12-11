@@ -19,6 +19,7 @@ use crate::storage::cache::file_cache::FileCache;
 use crate::util::hash::md5_hex;
 use crate::util::image_compat::transcode_to_jpeg_if_needed;
 use crate::util::text::{normalize_source_url, repair_encoded_url};
+use base64::Engine;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -39,6 +40,21 @@ pub struct ChapterPagination {
     pub seen_chapter_urls: Vec<String>,
     pub next_index: i32,
 }
+
+/// 全量备份中的单张封面图片（base64 编码的原始字节）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverImageBackup {
+    /// 封面 URL，与书架 book.coverUrl / customCoverUrl 对应，恢复后按 md5(url) 命中缓存。
+    pub url: String,
+    /// 缓存文件扩展名（真实字节对应的类型，如 jpg/png/webp）。
+    pub ext: String,
+    /// 原始图片字节的 base64 编码。
+    pub content: String,
+}
+
+/// 单张封面备份字节上限（2MB 足够任何书籍封面，防异常数据撑爆备份/恢复）。
+const MAX_BACKUP_COVER_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct BookService {
@@ -1348,6 +1364,124 @@ impl BookService {
         Ok(deleted)
     }
 
+    /// 批量导出封面图片字节，供本地目录「全量备份」打包封面本身（base64）。
+    /// 优先读取 public 命名空间下已缓存的封面文件（按 md5(url) 前缀匹配任意扩展名），
+    /// 缓存未命中时调用 get_cover 触发下载/转码，再把落盘后的缓存文件读回。
+    /// 返回项带 ext（缓存文件的真实扩展名），恢复时按同规则写回即可被 /reader3/cover 命中。
+    /// 单个封面失败不影响其余项：失败项直接跳过，不写入结果。
+    pub async fn export_cover_images(&self, urls: &[String]) -> Vec<CoverImageBackup> {
+        use base64::engine::general_purpose::STANDARD;
+        let dir = self.storage_dir.join("cache").join("public").join("cover");
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for url in urls {
+            let url = url.trim();
+            if url.is_empty() || !seen.insert(url.to_string()) {
+                continue;
+            }
+            // 只处理 http(s) 远程封面；本地书内嵌封面（/reader3/localEpubAsset）的字节
+            // 已随 export_local_books 的书目录一并打包，无需重复导出。
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                continue;
+            }
+            // 确保缓存存在：get_cover 命中缓存直接返回，未命中则下载并落盘（含转 JPEG）。
+            if self.get_cover("public", url).await.is_err() {
+                continue;
+            }
+            // 找到 md5(url) 对应的实际缓存文件（扩展名可能与 URL 推断不同）。
+            let name = md5_hex(url);
+            let prefix = format!("{}.", name);
+            let mut found: Option<(PathBuf, String)> = None;
+            if let Ok(mut entries) = fs::read_dir(&dir).await {
+                while let Ok(Some(entry)) = entries.next_entry().await {
+                    let p = entry.path();
+                    let ext = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let matched = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n == name || (n.starts_with(&prefix) && !ext.is_empty()))
+                        .unwrap_or(false);
+                    if matched {
+                        found = Some((p, if ext.is_empty() { "png".to_string() } else { ext }));
+                        break;
+                    }
+                }
+            }
+            if let Some((path, ext)) = found {
+                if let Ok(bytes) = fs::read(&path).await {
+                    // 单张封面超过上限不纳入备份：既防异常大图撑爆备份体积，
+                    // 也与 import 侧 2MB 上限保持一致（否则备份了也恢复不进去）。
+                    if !bytes.is_empty() && bytes.len() <= MAX_BACKUP_COVER_BYTES {
+                        out.push(CoverImageBackup {
+                            url: url.to_string(),
+                            ext,
+                            content: STANDARD.encode(&bytes),
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// 把全量备份里的封面图片字节写回 public 缓存，使 /reader3/cover 命中同一 URL 时
+    /// 直接返回图片、无需联网。按 md5(url).ext 命名，与 get_cover 的读取规则一致。
+    /// 单条失败不影响其余项，返回成功写入的张数。
+    pub async fn import_cover_images(&self, images: &[CoverImageBackup]) -> usize {
+        use base64::engine::general_purpose::STANDARD;
+        let dir = self.storage_dir.join("cache").join("public").join("cover");
+        if fs::create_dir_all(&dir).await.is_err() {
+            return 0;
+        }
+        let mut written = 0usize;
+        for img in images {
+            let url = img.url.trim();
+            if url.is_empty() {
+                continue;
+            }
+            let bytes = match STANDARD.decode(img.content.as_bytes()) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            if bytes.is_empty() || bytes.len() > MAX_BACKUP_COVER_BYTES {
+                continue;
+            }
+            // 只接受真实位图：SVG/HTML 等可执行或可伪装的内容一律拒绝。
+            // 封面缓存由所有用户共享（public 命名空间），若允许写入 SVG，
+            // 恢复接口就变成同源存储型 XSS / 缓存投毒的入口。
+            let is_raster_image = matches!(
+                content_type_from_bytes(&bytes).as_deref(),
+                Some("image/png")
+                    | Some("image/jpeg")
+                    | Some("image/gif")
+                    | Some("image/webp")
+                    | Some("image/bmp")
+                    | Some("image/avif")
+                    | Some("image/heic")
+            );
+            if !is_raster_image {
+                continue;
+            }
+            // 扩展名只允许 3~8 位字母数字，防路径穿越/异常文件名。
+            let ext = img.ext.to_ascii_lowercase();
+            if ext.is_empty()
+                || ext.len() > 8
+                || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                continue;
+            }
+            let target = dir.join(format!("{}.{}", md5_hex(url), ext));
+            if fs::write(&target, &bytes).await.is_ok() {
+                written += 1;
+            }
+        }
+        written
+    }
+
     pub async fn load_book_sources_cache(
         &self,
         user_ns: &str,
@@ -2421,6 +2555,40 @@ mod tests {
             .unwrap()
             .is_none());
         assert_eq!(service.chapter_list_cache.read().await.len(), 1);
+        let _ = tokio::fs::remove_dir_all(&storage_dir).await;
+    }
+    #[tokio::test]
+    async fn import_cover_images_accepts_raster_and_rejects_svg() {
+        use base64::engine::general_purpose::STANDARD;
+        let storage_dir =
+            std::env::temp_dir().join(format!("reader-rust-cover-import-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&storage_dir).await;
+        let service = BookService::new(
+            HttpClient::new(1, None).unwrap(),
+            RuleEngine::new().unwrap(),
+            FileCache::new(storage_dir.join("cache")),
+            storage_dir.to_str().unwrap(),
+        );
+        // PNG 魔数即可通过类型识别；SVG 会被拒绝，防止把共享封面缓存当成 XSS 载体。
+        let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>".to_vec();
+        let images = vec![
+            CoverImageBackup {
+                url: "https://example.com/a.png".to_string(),
+                ext: "png".to_string(),
+                content: STANDARD.encode(&png),
+            },
+            CoverImageBackup {
+                url: "https://example.com/b.svg".to_string(),
+                ext: "svg".to_string(),
+                content: STANDARD.encode(&svg),
+            },
+        ];
+        let imported = service.import_cover_images(&images).await;
+        assert_eq!(imported, 1);
+        let dir = storage_dir.join("cache").join("public").join("cover");
+        assert!(dir.join(format!("{}.png", md5_hex("https://example.com/a.png"))).exists());
+        assert!(!dir.join(format!("{}.svg", md5_hex("https://example.com/b.svg"))).exists());
         let _ = tokio::fs::remove_dir_all(&storage_dir).await;
     }
 }

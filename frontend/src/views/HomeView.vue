@@ -261,6 +261,10 @@ onUnmounted(() => {
 
 function triggerLocalBookUpload() {
   if (localBookUploading.value) return
+  if (!appStore.canImportLocalBooks) {
+    appStore.showToast('当前账号未开启本地存储权限，无法导入本地书', 'error')
+    return
+  }
   localBookFileInputRef.value?.click()
 }
 
@@ -269,6 +273,10 @@ async function handleLocalBookFileChange(event: Event) {
   const files = Array.from(input.files ?? [])
   input.value = ''
   if (!files.length) return
+  if (!appStore.canImportLocalBooks) {
+    appStore.showToast('当前账号未开启本地存储权限，无法导入本地书', 'error')
+    return
+  }
 
   // 先按扩展名过滤，非法文件单独计数，不阻断合法文件导入。
   const valid = files.filter((f) => {

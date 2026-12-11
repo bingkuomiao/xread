@@ -50,6 +50,7 @@ pub async fn export_local_books(
 }
 
 /// 按原 bookUrl 写回本地书正文（hash 不变，恢复后可直接打开）。
+/// 这是本地书写入路径，安全模式下同样受账号「本地存储」权限控制。
 pub async fn import_local_books(
     State(state): State<AppState>,
     auth: AuthContext,
@@ -57,9 +58,8 @@ pub async fn import_local_books(
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
     let user_ns = state
         .user_service
-        .resolve_write_user_ns(auth.access_token(), auth.secure_key(), auth.user_ns())
-        .await
-        .map_err(|_| AppError::BadRequest("NEED_LOGIN".to_string()))?;
+        .require_local_store_user(auth.access_token(), auth.secure_key(), auth.user_ns())
+        .await?;
 
     if req.books.len() > 5000 {
         return Err(AppError::BadRequest("一次恢复的本地书过多".to_string()));

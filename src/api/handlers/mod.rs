@@ -4,7 +4,9 @@ mod ai_proxy;
 mod book;
 mod book_group;
 mod book_source;
+mod cover_backup;
 mod local_book_data;
+mod local_backup;
 mod bookmark;
 mod replace_rule;
 mod rss;
@@ -18,6 +20,7 @@ pub use ai_model::*;
 pub use ai_proxy::*;
 pub use book::*;
 pub use book_group::*;
+pub use cover_backup::{export_cover_images, import_cover_images};
 pub use local_book_data::{export_local_books, import_local_books};
 pub use book_source::login_book_source;
 pub use book_source::*;
@@ -44,6 +47,12 @@ pub use user::{
 pub use webdav::{
     create_webdav_folder, delete_webdav_file, delete_webdav_file_list, get_webdav_file,
     get_webdav_file_list, upload_file_to_webdav, webdav_handler,
+};
+pub use local_backup::{
+    backup_local_books_to_local, create_local_backup_folder, delete_local_backup_file,
+    delete_local_backup_file_list, get_local_backup_file, get_local_backup_file_list,
+    get_local_backup_root, get_local_books_backup_info, restore_local_books_from_local,
+    upload_file_to_local_backup,
 };
 
 use crate::error::error::ApiResponse;

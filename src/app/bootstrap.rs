@@ -24,8 +24,11 @@ pub async fn run() -> anyhow::Result<()> {
         cfg.server_host, cfg.server_port
     );
 
+    // 慢查询（sqlx::query 的 WARN，默认阈值 1s）在 NAS 机械盘上是常态，不代表错误，
+    // 屏蔽该 target 的 WARN 以避免日志噪音；真正的 SQL 错误（ERROR）仍会保留。
+    let filter = format!("{},sqlx::query=error", cfg.log_level);
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::new(cfg.log_level.clone()))
+        .with_env_filter(EnvFilter::new(filter))
         .init();
 
     let storage_fs = StorageFs::new(&cfg.storage_dir, &cfg.assets_dir);

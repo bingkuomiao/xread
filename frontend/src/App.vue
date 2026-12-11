@@ -10,6 +10,7 @@
     <SourceManager v-model="appStore.showSourceManager" />
     <UserManager v-model="appStore.showUserManager" />
     <WebdavManager v-model="appStore.showWebdavManager" />
+    <AutoBackupDialog v-model="appStore.showAutoBackupManager" />
     <GroupManagerModal v-model="appStore.showGroupManager" />
     <SearchManageDialog v-model="appStore.showSearchManage" />
     <ExploreManageDialog v-model="appStore.showExploreManage" />
@@ -46,6 +47,7 @@ const LoginModal = defineAsyncComponent(() => import('./components/LoginModal.vu
 const SourceManager = defineAsyncComponent(() => import('./components/SourceManager.vue'))
 const UserManager = defineAsyncComponent(() => import('./components/UserManager.vue'))
 const WebdavManager = defineAsyncComponent(() => import('./components/WebdavManager.vue'))
+const AutoBackupDialog = defineAsyncComponent(() => import('./components/AutoBackupDialog.vue'))
 const GroupManagerModal = defineAsyncComponent(() => import('./components/bookshelf/GroupManagerModal.vue'))
 const SearchManageDialog = defineAsyncComponent(() => import('./components/SearchManageDialog.vue'))
 const ExploreManageDialog = defineAsyncComponent(() => import('./components/ExploreManageDialog.vue'))
@@ -60,6 +62,7 @@ import {
   syncReadingStatsFromServer,
   resetReadingStatsSessionMark,
 } from './utils/readingStats'
+import { startAutoBackupScheduler, type AutoBackupResult } from './utils/autoBackup'
 
 const route = useRoute()
 const appStore = useAppStore()
@@ -67,10 +70,37 @@ const appStore = useAppStore()
 const showHeader = computed(() => route.name !== 'reader')
 const showBottomNav = computed(() => route.name !== 'reader')
 
+let stopAutoBackup: (() => void) | null = null
+let lastBackupFailToastAt = 0
+
 onMounted(() => {
   // 首屏先用本地缓存即时渲染，避免等待网络期间样式闪烁。
   applyCustomUiTheme(loadCustomUiTheme())
   appStore.fetchUserInfo()
+
+  // 定时备份：同时写入 WebDAV 与本地目录两处，任一处成功即算成功。
+  // 只需确认运行环境可用（安全模式需已登录），未到点 / 不可用会自动跳过，不打扰用户。
+  stopAutoBackup = startAutoBackupScheduler({
+    canBackup: () => {
+      if (!appStore.userInfoLoaded) return false
+      // 安全模式下 WebDAV 与本地目录备份都写服务器，需登录且账号开启「服务器备份」；
+      // 否则每次都只会拿到权限错误，白白触发失败提示与退避。
+      if (!appStore.isSecureMode) return true
+      return appStore.isLoggedIn && !!appStore.userInfo?.enableWebdav
+    },
+    // 定时备份失败不再完全静默：否则用户以为一直在备份，实际每次都失败。
+    // 同类提示 30 分钟最多一次，避免退避窗口内反复打断。
+    onBackup: (result: AutoBackupResult) => {
+      if (result.ok) return
+      const now = Date.now()
+      if (now - lastBackupFailToastAt < 30 * 60 * 1000) return
+      lastBackupFailToastAt = now
+      appStore.showToast(`定时备份失败：${result.error || '未知原因'}`, 'error')
+    },
+  })
+
+  window.addEventListener('need-login', handleNeedLogin)
+  window.addEventListener('need-admin', handleNeedAdmin)
 })
 
 // 账号身份变化触发界面定制 + 阅读记录的同步（覆盖冷启动已登录、登录弹窗、need-login、切换账号）：
@@ -103,12 +133,9 @@ function handleNeedAdmin() {
   appStore.showToast('当前操作需要管理员权限', 'warning')
 }
 
-onMounted(() => {
-  window.addEventListener('need-login', handleNeedLogin)
-  window.addEventListener('need-admin', handleNeedAdmin)
-})
-
 onUnmounted(() => {
+  stopAutoBackup?.()
+  stopAutoBackup = null
   window.removeEventListener('need-login', handleNeedLogin)
   window.removeEventListener('need-admin', handleNeedAdmin)
 })

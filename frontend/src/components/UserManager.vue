@@ -9,7 +9,7 @@
           <header class="modal-header">
             <div>
               <h2>用户管理</h2>
-              <p class="subtitle">管理账号、密码、备份、本地存储与后端 AI 模型权限</p>
+              <p class="subtitle">管理账号、密码、服务器备份、本地书导入/存储与后端 AI 模型权限</p>
             </div>
             <div class="header-actions">
               <button class="icon-btn" :class="{ spinning: loading }" @click="loadUsers" title="刷新">
@@ -66,7 +66,7 @@
                 </div>
                 <div class="summary-card">
                   <span>{{ localStoreEnabledCount }}</span>
-                  <small>已开本地存储</small>
+                  <small>已开本地书存储</small>
                 </div>
                 <div class="summary-card">
                   <span>{{ aiModelEnabledCount }}</span>
@@ -141,6 +141,7 @@
                         class="mini-btn"
                         :class="{ active: !!user.enableLocalStore }"
                         :disabled="working"
+                        title="控制该账号能否导入 TXT/EPUB 本地书并在服务器保存本地书正文"
                         @click="handleTogglePermission(user, 'enableLocalStore', !user.enableLocalStore)"
                       >
                         本地存储

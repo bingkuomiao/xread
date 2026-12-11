@@ -80,13 +80,35 @@ export function exportLocalBooksData(bookUrls: string[]): Promise<LocalBookBacku
   // 后端 /exportLocalBooks 直接返回 LocalBookBackupData[] 数组（ApiResponse::ok(array)），
   // http 层解包后 r.data 即数组本身。旧实现误读 r.data.books 恒为 undefined → 回退空数组，
   // 导致 WebDAV 备份静默丢失全部本地书正文。此处直接取数组并做形状防御。
-  return http.post<LocalBookBackupData[]>('/exportLocalBooks', { bookUrls })
+  return http.post<LocalBookBackupData[]>('/exportLocalBooks', { bookUrls }, { timeout: 600000 })
     .then((r) => (Array.isArray(r.data) ? r.data : []))
 }
 
 /** 按原 bookUrl 写回本地书正文，返回成功恢复的书数。 */
 export function importLocalBooksData(books: LocalBookBackupData[]): Promise<number> {
-  return http.post<{ imported: number }>('/importLocalBooks', { books })
+  return http.post<{ imported: number }>('/importLocalBooks', { books }, { timeout: 600000 })
+    .then((r) => r.data?.imported ?? 0)
+}
+
+/** 全量备份中的单张封面图片（URL + 缓存扩展名 + base64 字节）。 */
+export interface CoverImageBackupData {
+  url: string
+  ext: string
+  content: string
+}
+
+/**
+ * 批量导出封面图片字节（base64），供本地目录全量备份打包封面本身。
+ * 后端按 public 缓存（或远程下载）取字节，单张失败自动跳过，返回实际导出的图片。
+ */
+export function exportCoverImages(urls: string[]): Promise<CoverImageBackupData[]> {
+  return http.post<CoverImageBackupData[]>('/exportCoverImages', { urls }, { timeout: 600000 })
+    .then((r) => (Array.isArray(r.data) ? r.data : []))
+}
+
+/** 把封面图片字节写回 public 缓存，恢复后 /reader3/cover 命中同一 URL 即可离线显示。 */
+export function importCoverImages(images: CoverImageBackupData[]): Promise<number> {
+  return http.post<{ imported: number }>('/importCoverImages', { images }, { timeout: 600000 })
     .then((r) => r.data?.imported ?? 0)
 }
 

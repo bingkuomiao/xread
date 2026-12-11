@@ -12,7 +12,7 @@ use axum::{
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 use tokio::fs;
 use uuid::Uuid;
 
@@ -44,6 +44,9 @@ pub async fn get_webdav_file_list(
     let path = req.path.unwrap_or_else(|| "/".to_string());
     let parts = normalize_rel_path(&path)?;
     let full = join_parts(&home, &parts);
+    if !within_webdav_home(&home, &full) {
+        return Err(AppError::BadRequest("非法路径".to_string()));
+    }
     if !full.exists() {
         return Ok(Json(ApiResponse::err("路径不存在")));
     }
@@ -92,6 +95,9 @@ pub async fn get_webdav_file(
     }
     let parts = normalize_rel_path(&path)?;
     let full = join_parts(&home, &parts);
+    if !within_webdav_home(&home, &full) {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    }
     if !full.exists() || full.is_dir() {
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
@@ -124,30 +130,52 @@ pub async fn upload_file_to_webdav(
             }
             continue;
         }
+        // multipart 文件名完全由客户端控制：必须校验为单个合法路径段。
+        // 否则 "../../x" 或绝对路径会经 PathBuf::join 写到 webdav home 之外（任意文件写入）。
         let filename = field
             .file_name()
             .map(|s| s.to_string())
             .unwrap_or_else(|| "file".to_string());
+        let file_parts = normalize_rel_path(&filename)?;
+        if file_parts.len() != 1 || file_parts[0].starts_with('.') {
+            return Err(AppError::BadRequest("非法文件名".to_string()));
+        }
+        let safe_name = file_parts[0].clone();
         let data = field
             .bytes()
             .await
             .map_err(|e| AppError::BadRequest(e.to_string()))?;
         let rel = normalize_rel_path(&path)?;
         let dir = join_parts(&home, &rel);
+        if !within_webdav_home(&home, &dir) {
+            return Err(AppError::BadRequest("非法路径".to_string()));
+        }
         fs::create_dir_all(&dir)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
-        let target = dir.join(&filename);
-        fs::write(&target, data)
-            .await
-            .map_err(|e| AppError::Internal(e.into()))?;
+        let target = dir.join(&safe_name);
+        // 临时文件 + 原子替换：上传中断不会留下半截 JSON 覆盖同名备份。
+        let tmp = dir.join(format!(
+            ".{}.uploading-{}-{}",
+            safe_name,
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        if let Err(e) = fs::write(&tmp, &data).await {
+            let _ = fs::remove_file(&tmp).await;
+            return Err(AppError::Internal(e.into()));
+        }
+        if let Err(e) = fs::rename(&tmp, &target).await {
+            let _ = fs::remove_file(&tmp).await;
+            return Err(AppError::Internal(e.into()));
+        }
         let meta = fs::metadata(&target)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
         file_list.push(serde_json::json!({
-            "name": filename,
+            "name": safe_name,
             "size": meta.len(),
-            "path": target.to_string_lossy().replace(home.to_string_lossy().as_ref(), ""),
+            "path": build_relative_path(&rel, &safe_name),
             "lastModified": meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(now_ts()),
             "isDirectory": meta.is_dir()
         }));
@@ -167,7 +195,14 @@ pub async fn delete_webdav_file(
         return Ok(Json(ApiResponse::err("参数错误")));
     }
     let rel = normalize_rel_path(&path)?;
+    // path="/" 会解析成空段 → target==home，remove_dir_all 将清空整个用户备份目录。
+    if rel.is_empty() {
+        return Ok(Json(ApiResponse::err("参数错误")));
+    }
     let target = join_parts(&home, &rel);
+    if !within_webdav_home(&home, &target) {
+        return Ok(Json(ApiResponse::err("非法路径")));
+    }
     if !target.exists() {
         return Ok(Json(ApiResponse::err("路径不存在")));
     }
@@ -196,7 +231,13 @@ pub async fn delete_webdav_file_list(
             continue;
         }
         let rel = normalize_rel_path(&p)?;
+        if rel.is_empty() {
+            continue; // 防止误删整个备份根目录
+        }
         let target = join_parts(&home, &rel);
+        if !within_webdav_home(&home, &target) {
+            continue;
+        }
         if target.exists() {
             if target.is_dir() {
                 let _ = fs::remove_dir_all(target).await;
@@ -235,6 +276,9 @@ pub async fn create_webdav_folder(
 
     // 父目录必须存在且为目录，避免 create_dir 在错误位置创建或抛原始 IO 错误。
     let parent_full = join_parts(&home, &normalize_rel_path(&parent)?);
+    if !within_webdav_home(&home, &target) {
+        return Ok(Json(ApiResponse::err("非法路径")));
+    }
     if !parent_full.exists() || !parent_full.is_dir() {
         return Ok(Json(ApiResponse::err("父目录不存在")));
     }
@@ -269,6 +313,15 @@ pub async fn webdav_handler(
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
     let full = join_parts(&home, &rel);
+    if !within_webdav_home(&home, &full) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // 根目录只允许 PROPFIND（列目录）；DELETE home 会清空该用户全部 WebDAV 数据。
+    if rel.is_empty()
+        && !matches!(method.as_str(), "OPTIONS" | "PROPFIND" | "LOCK" | "UNLOCK" | "GET")
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
 
     match method.as_str() {
         "OPTIONS" => StatusCode::OK.into_response(),
@@ -335,6 +388,10 @@ async fn webdav_home(state: &AppState, user_ns: &str) -> Result<PathBuf, AppErro
 }
 
 fn normalize_rel_path(path: &str) -> Result<Vec<String>, AppError> {
+    // 反斜杠与盘符冒号在 Windows 语义下可绕过分段校验，直接拒绝。
+    if path.contains('\\') || path.contains(':') {
+        return Err(AppError::BadRequest("非法路径".to_string()));
+    }
     let mut parts = Vec::new();
     for p in path.split('/') {
         if p.is_empty() || p == "." {
@@ -346,6 +403,28 @@ fn normalize_rel_path(path: &str) -> Result<Vec<String>, AppError> {
         parts.push(p.to_string());
     }
     Ok(parts)
+}
+
+/// 符号链接/路径围栏：字符串级 normalize_rel_path 只挡得住字面的 ".."，
+/// 挡不住 home 里指向外部的符号链接。所有读/写/删（含标准 WebDAV 方法）统一过此检查。
+/// 目标可能尚不存在（PUT/MKCOL/上传），因此向上找到最近的已存在祖先再 canonicalize；
+/// 若目标本身是符号链接，canonicalize 会解析到外部，同样被拒绝。
+fn within_webdav_home(home: &FsPath, target: &FsPath) -> bool {
+    let home_c = match home.canonicalize() {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    let mut probe: &FsPath = target;
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) => probe = p,
+            None => return false,
+        }
+    }
+    match probe.canonicalize() {
+        Ok(p) => p.starts_with(&home_c),
+        Err(_) => false,
+    }
 }
 
 fn join_parts(home: &PathBuf, parts: &Vec<String>) -> PathBuf {
@@ -500,7 +579,13 @@ async fn webdav_move(home: &PathBuf, full: &PathBuf, headers: &HeaderMap) -> Res
         Ok(p) => p,
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
+    if rel.is_empty() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let dest = join_parts(home, &rel);
+    if !within_webdav_home(home, &dest) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if dest.exists() {
         let overwrite = headers
             .get("Overwrite")
@@ -538,7 +623,13 @@ async fn webdav_copy(home: &PathBuf, full: &PathBuf, headers: &HeaderMap) -> Res
         Ok(p) => p,
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
+    if rel.is_empty() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let dest = join_parts(home, &rel);
+    if !within_webdav_home(home, &dest) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if dest.exists() {
         let overwrite = headers
             .get("Overwrite")
@@ -603,4 +694,44 @@ fn webdav_unlock(headers: &HeaderMap) -> Response {
         resp.headers_mut().insert("Lock-Token", v);
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_rel_path_rejects_traversal_and_windows_semantics() {
+        assert_eq!(normalize_rel_path("/backups/a.json").unwrap(), vec!["backups", "a.json"]);
+        assert!(normalize_rel_path("/../etc/passwd").is_err());
+        assert!(normalize_rel_path("a\\b.txt").is_err());
+        assert!(normalize_rel_path("C:/x").is_err());
+        // 作为上传文件名使用时，绝对路径会拆成多段，被「单段」校验拒绝。
+        assert!(normalize_rel_path("/etc/passwd").unwrap().len() > 1);
+        assert!(normalize_rel_path("/").unwrap().is_empty());
+    }
+
+    #[test]
+    fn within_webdav_home_allows_normal_paths_and_blocks_symlink_escape() {
+        let root = std::env::temp_dir().join(format!("xread-webdav-fence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join("backups")).unwrap();
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // 正常路径与「尚不存在的深层目标」都允许（向上找到存在的祖先）。
+        assert!(within_webdav_home(&home, &home.join("backups/a.json")));
+        assert!(within_webdav_home(&home, &home.join("new/deep/a.json")));
+
+        // home 内指向外部的符号链接必须被挡住（字符串校验挡不住这种逃逸）。
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, home.join("escape")).unwrap();
+            assert!(!within_webdav_home(&home, &home.join("escape/secret.txt")));
+            assert!(!within_webdav_home(&home, &home.join("escape")));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

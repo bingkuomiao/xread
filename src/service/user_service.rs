@@ -679,6 +679,34 @@ impl UserService {
         Ok(user.username)
     }
 
+    /// 本地书导入/存储权限。
+    ///
+    /// - 安全模式：必须登录且账号开启「本地存储」，否则拒绝写入本地书；
+    /// - 非安全模式：没有账号体系，沿用写路径命名空间规则，保持原有行为。
+    pub async fn require_local_store_user(
+        &self,
+        access_token: Option<&str>,
+        secure_key: Option<&str>,
+        user_ns: Option<&str>,
+    ) -> Result<String, AppError> {
+        if !self.cfg.secure {
+            return self
+                .resolve_write_user_ns(access_token, secure_key, user_ns)
+                .await;
+        }
+        let token = access_token.ok_or_else(|| AppError::BadRequest("NEED_LOGIN".to_string()))?;
+        let user = self
+            .check_auth(token)
+            .await?
+            .ok_or_else(|| AppError::BadRequest("NEED_LOGIN".to_string()))?;
+        if !user.enable_local_store {
+            return Err(AppError::BadRequest(
+                "未开启本地存储权限，无法导入本地书".to_string(),
+            ));
+        }
+        Ok(user.username)
+    }
+
     async fn save_new_session(&self, user: &mut User) -> Result<Value, AppError> {
         let now = now_ms();
         user.last_login_at = now;
@@ -1687,6 +1715,58 @@ mod tests {
         let fresh = service.check_auth(&token).await.unwrap().unwrap();
         assert!(fresh.enable_ai_model);
 
+        let _ = fs::remove_dir_all(temp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn local_store_permission_gates_import_in_secure_mode() {
+        let (service, temp_dir) = create_user_service().await;
+        let login = service
+            .login("reader1", "password123", false, None)
+            .await
+            .unwrap();
+        let token = login["accessToken"].as_str().unwrap().to_string();
+
+        // 默认没有「本地存储」权限：不能写入本地书。
+        let err = service
+            .require_local_store_user(Some(&token), None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::BadRequest(msg) if msg.contains("本地存储")));
+
+        // 管理员开启后，同一会话立即放行。
+        service
+            .update_user("reader1", None, Some(true), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            service
+                .require_local_store_user(Some(&token), None, None)
+                .await
+                .unwrap(),
+            "reader1"
+        );
+
+        // 未登录仍拒绝。
+        let err = service
+            .require_local_store_user(None, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::BadRequest(msg) if msg == "NEED_LOGIN"));
+
+        let _ = fs::remove_dir_all(temp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn local_store_permission_allows_anonymous_in_non_secure_mode() {
+        let (service, temp_dir) = create_user_service_with_secure(false).await;
+        assert_eq!(
+            service
+                .require_local_store_user(None, None, None)
+                .await
+                .unwrap(),
+            "default"
+        );
         let _ = fs::remove_dir_all(temp_dir).await;
     }
 

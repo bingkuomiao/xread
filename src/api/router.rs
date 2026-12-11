@@ -122,6 +122,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/reader3/exportLocalBook", post(handlers::export_local_book))
         .route("/reader3/exportLocalBooks", post(handlers::export_local_books))
         .route("/reader3/importLocalBooks", post(handlers::import_local_books))
+        .route("/reader3/exportCoverImages", post(handlers::export_cover_images))
+        .route("/reader3/importCoverImages", post(handlers::import_cover_images))
         .route("/reader3/uploadEpubBook", post(handlers::upload_epub_book))
         .route("/reader3/saveBook", post(handlers::save_book))
         .route("/reader3/saveBooks", post(handlers::save_books))
@@ -274,6 +276,46 @@ pub fn build_router(state: AppState) -> Router {
             post(handlers::create_webdav_folder),
         )
         .route("/reader3/webdav/*path", any(handlers::webdav_handler))
+        .route(
+            "/reader3/getLocalBackupRoot",
+            get(handlers::get_local_backup_root),
+        )
+        .route(
+            "/reader3/getLocalBackupFileList",
+            get(handlers::get_local_backup_file_list),
+        )
+        .route(
+            "/reader3/getLocalBackupFile",
+            get(handlers::get_local_backup_file),
+        )
+        .route(
+            "/reader3/uploadFileToLocalBackup",
+            post(handlers::upload_file_to_local_backup),
+        )
+        .route(
+            "/reader3/deleteLocalBackupFile",
+            post(handlers::delete_local_backup_file),
+        )
+        .route(
+            "/reader3/deleteLocalBackupFileList",
+            post(handlers::delete_local_backup_file_list),
+        )
+        .route(
+            "/reader3/createLocalBackupFolder",
+            post(handlers::create_local_backup_folder),
+        )
+        .route(
+            "/reader3/backupLocalBooksToLocal",
+            post(handlers::backup_local_books_to_local),
+        )
+        .route(
+            "/reader3/restoreLocalBooksFromLocal",
+            post(handlers::restore_local_books_from_local),
+        )
+        .route(
+            "/reader3/getLocalBooksBackupInfo",
+            get(handlers::get_local_books_backup_info),
+        )
         .route("/reader3/login", post(handlers::login))
         .route("/reader3/logout", post(handlers::logout))
         .route("/reader3/getUserInfo", get(handlers::get_user_info))

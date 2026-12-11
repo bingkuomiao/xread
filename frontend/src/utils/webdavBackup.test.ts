@@ -19,6 +19,10 @@ describe('WebDAV 备份白名单', () => {
     expect(LOCAL_STORAGE_KEYS).toContain('xread-search-all-default')
   })
 
+  it('白名单包含本地书封面缓存，保证再次导入可匹配封面', () => {
+    expect(LOCAL_STORAGE_KEYS).toContain('xread-local-cover-cache-v1')
+  })
+
   it('两个搜索开关可被备份捕获，并在恢复后写回', () => {
     localStorage.setItem('xread-exact-match', 'true')
     localStorage.setItem('xread-search-all-default', 'false')
@@ -35,9 +39,11 @@ describe('WebDAV 备份白名单', () => {
     expect(localStorage.getItem('xread-search-all-default')).toBe('false')
   })
 
-  it('恢复时白名单内未提供的 key 会被清除，避免残留旧值', () => {
+  it('恢复旧备份时不删除备份里缺少的 key，避免重置新版本设置', () => {
     localStorage.setItem('xread-exact-match', 'true')
-    applyLocalState({}) // 备份里没有该 key
-    expect(localStorage.getItem('xread-exact-match')).toBeNull()
+    localStorage.setItem('xread-custom-ui-theme', '{"bg":"#fff"}')
+    applyLocalState({}) // 备份里没有这些 key
+    expect(localStorage.getItem('xread-exact-match')).toBe('true')
+    expect(localStorage.getItem('xread-custom-ui-theme')).toBe('{"bg":"#fff"}')
   })
 })

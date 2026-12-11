@@ -118,7 +118,7 @@ describe('本地书正文备份导出/导入（WebDAV 备份不丢正文回归�
 
     expect(postMock).toHaveBeenCalledWith('/exportLocalBooks', {
       bookUrls: ['local-txt:a', 'local-epub:b'],
-    })
+    }, expect.objectContaining({ timeout: 600000 }))
     expect(result).toEqual(payload)
     expect(result).toHaveLength(2)
   })
@@ -134,7 +134,7 @@ describe('本地书正文备份导出/导入（WebDAV 备份不丢正文回归�
     expect(n).toBe(3)
     expect(postMock).toHaveBeenCalledWith('/importLocalBooks', {
       books: [{ bookUrl: 'a', files: [] }],
-    })
+    }, expect.objectContaining({ timeout: 600000 }))
   })
 })
 

@@ -4,6 +4,10 @@
 # Rust build artifacts
 target/
 target-aarch64/
+target-musl-amd64/
+target-musl-arm64/
+arm64_musl_compat.o
+libarm64_musl_compat.a
 
 # Python cache
 __pycache__/

@@ -22,12 +22,15 @@ pub struct LocalBookBackup {
     pub files: Vec<LocalBookFile>,
 }
 
-/// 单文件解码后上限（略大于 epub 上传上限 80MB）。
-const MAX_FILE_BYTES: usize = 120 * 1024 * 1024;
+/// 单文件上限。备份需 base64（体积 ×1.34）后再经 JSON 传输，
+/// 120MB 的单文件会产出 160MB 字符串，单本就能超过前端 95MB 上传上限，
+/// 还会在 NAS 上造成数百 MB 的峰值内存。48MB 足以覆盖绝大多数 TXT/EPUB。
+const MAX_FILE_BYTES: usize = 48 * 1024 * 1024;
 /// 单本书文件数量上限（与 epub 解包上限一致）。
 const MAX_FILES_PER_BOOK: usize = 3000;
-/// 单次备份/恢复的总字节上限，避免异常数据撑爆内存。
-const MAX_TOTAL_BYTES: usize = 600 * 1024 * 1024;
+/// 单次备份/恢复的总字节上限。前端按 70MB 序列化预算分批请求，
+/// 这里取 64MB 原始字节（base64 后约 86MB），留出 JSON 结构余量。
+const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct LocalBookDataService {
@@ -104,13 +107,18 @@ impl LocalBookDataService {
                                 .unwrap_or(&path)
                                 .to_string_lossy()
                                 .replace('\\', "/");
+                            // 先用元数据判断大小再读：fs::read 会整文件进内存，
+                            // 一个异常大文件就足以把后端 OOM（尤其 ARM NAS）。
+                            if ty.len() > MAX_FILE_BYTES as u64 {
+                                continue;
+                            }
+                            if total.saturating_add(ty.len() as usize) > MAX_TOTAL_BYTES {
+                                break; // 已达本次导出总量上限，其余文件不再读取
+                            }
                             let bytes = fs::read(&path)
                                 .await
                                 .map_err(|e| AppError::Internal(e.into()))?;
                             total = total.saturating_add(bytes.len());
-                            if total > MAX_TOTAL_BYTES || bytes.len() > MAX_FILE_BYTES {
-                                continue; // 超大文件跳过，避免备份异常膨胀
-                            }
                             files.push(LocalBookFile {
                                 path: rel,
                                 content: STANDARD.encode(&bytes),

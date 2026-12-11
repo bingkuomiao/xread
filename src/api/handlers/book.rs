@@ -1159,11 +1159,11 @@ pub async fn upload_txt_book(
     auth: AuthContext,
     mut multipart: Multipart,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
+    // 本地书导入受账号「本地存储」权限控制（安全模式）。
     let user_ns = state
         .user_service
-        .require_login_user_ns(auth.access_token())
-        .await
-        .map_err(|_| AppError::BadRequest("NEED_LOGIN".to_string()))?;
+        .require_local_store_user(auth.access_token(), auth.secure_key(), auth.user_ns())
+        .await?;
 
     let mut file_name = String::new();
     let mut bytes: Option<Vec<u8>> = None;
@@ -1240,11 +1240,11 @@ pub async fn upload_epub_book(
     auth: AuthContext,
     mut multipart: Multipart,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
+    // 本地书导入受账号「本地存储」权限控制（安全模式）。
     let user_ns = state
         .user_service
-        .require_login_user_ns(auth.access_token())
-        .await
-        .map_err(|_| AppError::BadRequest("NEED_LOGIN".to_string()))?;
+        .require_local_store_user(auth.access_token(), auth.secure_key(), auth.user_ns())
+        .await?;
 
     let mut file_name = String::new();
     let mut bytes: Option<Vec<u8>> = None;
@@ -1800,6 +1800,8 @@ pub async fn get_book_cover(
             header::CACHE_CONTROL,
             header::HeaderValue::from_static("private, max-age=3600"),
         );
+        // 封面缓存内容来自外部图片/恢复数据，禁止浏览器按内容嗅探改变类型。
+        headers.insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
         if let Ok(v) = header::HeaderValue::from_str(&content_type) {
             headers.insert(header::CONTENT_TYPE, v);
         }
@@ -1820,6 +1822,7 @@ pub async fn get_book_cover(
                 header::CACHE_CONTROL,
                 header::HeaderValue::from_static("86400"),
             );
+            headers.insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
             if let Ok(v) = header::HeaderValue::from_str(&content_type) {
                 headers.insert(header::CONTENT_TYPE, v);
             }

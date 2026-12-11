@@ -54,6 +54,11 @@ export const useAppStore = defineStore('app', () => {
   const versionUpdateChecked = ref(false)
   let versionUpdateToastVersion = ''
   const canCheckVersionUpdate = computed(() => !isSecureMode.value || adminAuthorized.value)
+  // 本地书导入/存储权限：安全模式需登录且账号开启「本地存储」；
+  // 非安全模式没有账号体系，沿用原有行为直接允许。
+  const canImportLocalBooks = computed(
+    () => !isSecureMode.value || (isLoggedIn.value && !!userInfo.value?.enableLocalStore),
+  )
   // 书源管理权限：
   // 1. 管理员（isAdmin 或 adminAuthorized）可管理
   // 2. 已登录普通用户（isLoggedIn）可管理自己的书源
@@ -241,6 +246,7 @@ export const useAppStore = defineStore('app', () => {
   const showSourceManager = ref(false)
   const showUserManager = ref(false)
   const showWebdavManager = ref(false)
+  const showAutoBackupManager = ref(false)
   const showGroupManager = ref(false)
   const showSearchManage = ref(false)
   const showExploreManage = ref(false)
@@ -388,10 +394,10 @@ export const useAppStore = defineStore('app', () => {
     searchAllByDefault, setSearchAllByDefault, toggleSearchAllByDefault,
     matchCoverByIdle, setMatchCoverByIdle, toggleMatchCoverByIdle,
     userInfo, userInfoLoaded, isSecureMode, needSecureKey, secureKeyRequired, adminAuthorized, publicRead,
-    canManageBookSources, secureKey, isLoggedIn,
+    canManageBookSources, canImportLocalBooks, secureKey, isLoggedIn,
     versionUpdate, versionUpdateLoading, versionUpdateChecked, canCheckVersionUpdate, hasVersionUpdateReminder,
     fetchUserInfo, setUser, clearUser, setSecureKey, updateUserInfo, checkVersionUpdate, dismissVersionUpdateReminder,
-    showLoginModal, showSettingsDrawer, showSourceManager, showUserManager, showWebdavManager, showGroupManager, showSearchManage, showExploreManage, showSourceCompatibility,
+    showLoginModal, showSettingsDrawer, showSourceManager, showUserManager, showWebdavManager, showAutoBackupManager, showGroupManager, showSearchManage, showExploreManage, showSourceCompatibility,
     sourceGroupVersion, bumpSourceGroupVersion,
     isOnline, pwaReady, pwaUpdateAvailable, deferredInstallPrompt, waitingServiceWorker,
     setOnlineStatus, setPwaReady, setPwaUpdateAvailable, setDeferredInstallPrompt, setWaitingServiceWorker, installPwa, applyPwaUpdate,
