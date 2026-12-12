@@ -92,11 +92,20 @@
               </svg>
               AI资料
             </button>
-            <button class="action-btn danger" @click="deleteBook">
+            <!-- 书架状态决定动作：已在书架才能「删除」，不在书架则「加入」。
+                 以前无论是否在书架都显示红字删除，从搜索结果/发现页点开一本没加过的书时，
+                 点下去实际只是空删一次，既没反馈也没法加入。 -->
+            <button v-if="inShelf" class="action-btn danger" @click="deleteBook">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
                 <path d="M3 6h18M19 6v14a3 3 0 0 1-3-3H7c-1 0-2-1-2-2V6M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
               </svg>
               删除
+            </button>
+            <button v-else class="action-btn" :disabled="addingToShelf" @click="addBook">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+              {{ addingToShelf ? '加入中…' : '加入' }}
             </button>
             <button class="action-btn" @click="close">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
@@ -138,6 +147,20 @@ const coverFailed = ref(false)
 const chapters = ref<BookChapter[]>([])
 const chaptersLoading = ref(false)
 const showAllChapters = ref(false)
+const addingToShelf = ref(false)
+
+/**
+ * 这本书当前是否在书架里。
+ *
+ * 判定用 bookUrl：removeBook 也是按 bookUrl 删的，两者必须同源，否则会出现
+ * 「按钮显示删除、点了却删不掉」或「显示加入、加入后仍是加入」。
+ * 书架是响应式的，加入/删除后这个 computed 会自动翻转按钮。
+ */
+const inShelf = computed(() => {
+  const url = props.book?.bookUrl
+  if (!url) return false
+  return shelfStore.books.some((b) => b.bookUrl === url)
+})
 
 const coverSrc = computed(() => {
   if (coverFailed.value || !props.book) return ''
@@ -230,6 +253,36 @@ async function deleteBook() {
     appStore.showToast(`已删除 "${b.name}"`, 'success')
   } catch (e: unknown) {
     appStore.showToast((e as Error).message, 'error')
+  }
+}
+
+/**
+ * 加入书架（书籍尚未在书架时按钮调用的就是这个）。
+ *
+ * 不关弹窗：addToShelf 会先乐观置顶，inShelf 随即变 true，按钮当场从「加入」变成
+ * 「删除」，用户能直接看到结果；关掉弹窗反而会让人怀疑到底加没加上。
+ */
+async function addBook() {
+  if (!props.book || addingToShelf.value) return
+  const b = props.book as Book
+  addingToShelf.value = true
+  try {
+    await shelfStore.addToShelf({
+      name: b.name,
+      author: b.author,
+      bookUrl: b.bookUrl,
+      origin: b.origin,
+      originName: b.originName,
+      coverUrl: b.coverUrl,
+      intro: b.intro,
+      kind: b.kind,
+      wordCount: b.wordCount,
+    })
+    appStore.showToast(`"${b.name}" 已加入书架`, 'success')
+  } catch (e: unknown) {
+    appStore.showToast((e as Error).message, 'error')
+  } finally {
+    addingToShelf.value = false
   }
 }
 </script>
@@ -516,6 +569,11 @@ async function deleteBook() {
 
 .action-btn:hover {
   background: var(--color-bg-hover);
+}
+
+.action-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .action-btn.primary {
