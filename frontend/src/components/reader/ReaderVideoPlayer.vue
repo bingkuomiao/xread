@@ -333,6 +333,34 @@ function destroyHls() {
 }
 
 /**
+ * 彻底销毁当前播放器实例。
+ *
+ * 为什么不能用 art.destroy(false)：那个重载只给节点加一个 .art-destroy 类，
+ * 既不摘掉 <video> 也不清容器，旧实例会一直挂在 DOM 上（ArtPlayer 自身没有
+ * .art-destroy 样式）。反复进出阅读页后，多个 <video>/MSE 实例并存，iOS WebKit
+ * 会耗尽可用的媒体解码通道，表现为「播几次之后所有视频都黑屏」。
+ *
+ * 顺序很重要：先把 Teleport 目标置空并等一帧，让 Vue 把顶部关闭/更多按钮、
+ * 面板从 $player 里摘出去，再 destroy(true) 清容器——否则 Vue 后续 removeChild
+ * 会找不到节点而报错。
+ */
+async function teardownPlayer() {
+  const prev = art
+  art = null
+  unwatchControlClass()
+  playerHost.value = null
+  await nextTick()
+  destroyHls()
+  if (prev) {
+    try {
+      // reset() 摘掉 src 并 load()，让内核立即释放解码器；destroy(true) 再清空容器
+      prev.destroy(true)
+    } catch {}
+  }
+  if (artContainerRef.value) artContainerRef.value.innerHTML = ''
+}
+
+/**
  * 依据视频真实分辨率与可用视口，计算与视频比例完全一致的精确像素尺寸。
  * 容器比例 === 视频比例，因此不会出现任何左右 / 上下黑边。
  */
@@ -345,8 +373,13 @@ function fitToVideo() {
   const ratio = vw / vh
   videoRatio.value = ratio
 
-  const holder = artContainerRef.value?.parentElement?.parentElement
+  // 可用宽度直接取播放器容器；以前取 parentElement.parentElement（stage），
+  // 组件刚挂载、父级 flex 尚未布局时宽度可能是 0，会把容器算成 1px×N，
+  // 整个播放器塌成一条线（看起来就是全黑）。
+  const holder = artContainerRef.value
   const availW = holder && holder.clientWidth > 0 ? holder.clientWidth : window.innerWidth
+  // 布局未完成的兜底：保留占位尺寸，等 ResizeObserver/下一帧再算，绝不写死 1px
+  if (!availW || availW < 80) return
   const isMobile = window.innerWidth <= 768
   const availH = window.innerHeight * (isMobile ? 0.62 : 0.74)
 
@@ -357,8 +390,8 @@ function fitToVideo() {
     w = h * ratio
   }
 
-  boxWidth.value = Math.max(1, Math.floor(w))
-  boxHeight.value = Math.max(1, Math.floor(h))
+  boxWidth.value = Math.max(120, Math.floor(w))
+  boxHeight.value = Math.max(68, Math.floor(h))
 }
 
 function onWindowResize() {
@@ -710,6 +743,23 @@ function togglePip() {
 }
 
 let initToken = 0
+// 播放中自动收起控制层的定时器：ArtPlayer 不会自己隐藏控制层，
+// 手机上会一直盖在画面上（顶部标题/关闭/更多 + 底部控制栏），既挡画面也挡中央播放键。
+// 播放开始后 3 秒收起；点画面唤出后重新计时；暂停时立即恢复并停止计时。
+let autoHideControlsTimer: number | null = null
+function clearAutoHideTimer() {
+  if (autoHideControlsTimer !== null) {
+    window.clearTimeout(autoHideControlsTimer)
+    autoHideControlsTimer = null
+  }
+}
+function scheduleAutoHideControls() {
+  clearAutoHideTimer()
+  autoHideControlsTimer = window.setTimeout(() => {
+    autoHideControlsTimer = null
+    if (art?.video && !art.video.paused) art.controls.show = false
+  }, 3000)
+}
 async function initPlayer() {
   if (!artContainerRef.value || !props.url) return
   const token = ++initToken
@@ -722,12 +772,10 @@ async function initPlayer() {
   }
   if (token !== initToken || !artContainerRef.value) return
 
-  if (art) {
-    art.destroy(false)
-    art = null
-  }
-  destroyHls()
-  unwatchControlClass()
+  // 彻底销毁上一个实例（含旧 <video> 与容器内 DOM），避免反复进出后
+  // 多个播放器/解码器并存导致的黑屏。
+  await teardownPlayer()
+  if (token !== initToken || !artContainerRef.value) return
   // 切集/重建播放器：停止组件内的轮询与弹窗；**不取消后端任务、不清登记表**，
   // 这样新一集初始化完还能把上一集遗留的任务找回来继续轮询（见 adoptBackgroundTask）。
   resetDownloadSession()
@@ -871,6 +919,25 @@ async function initPlayer() {
   // 显隐本身由 MutationObserver 跟随 DOM 上的 art-control-show，不在这里维护第二份状态。
   art.on('control', (state: boolean) => {
     if (!state) closeAllPanels()
+    if (state && art && !art.video.paused) scheduleAutoHideControls()
+  })
+
+  // 播放中让控制层自动淡出，避免长期遮挡画面与中央播放键；暂停则重新显示
+  art.on('video:play', () => {
+    scheduleAutoHideControls()
+  })
+  art.on('video:pause', () => {
+    clearAutoHideTimer()
+    if (art) art.controls.show = true
+  })
+  // 网络/解码失败时不要只留一块黑屏：恢复控制层并给出可读提示
+  // （HLS 致命错误另由 customType 的 ERROR 回调处理）
+  art.on('video:error', () => {
+    clearAutoHideTimer()
+    if (art) {
+      art.controls.show = true
+      art.notice.show = '视频加载失败，请检查网络或切换书源后重试'
+    }
   })
 
   // ArtPlayer 在 play()/pause() 内部先写 notice（"播放"/"暂停"）再 emit 对应事件，
@@ -947,8 +1014,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   initToken++ // 使未完成的异步初始化失效，避免卸载后仍创建播放器
-  destroyHls()
-  unwatchControlClass()
+  clearAutoHideTimer()
   // 组件销毁：只停轮询，保留了登记表里的任务——下次重建组件时 reclaim 回来，
   // 后端任务也会按 TTL 自行完成/清理。
   stopDownloadPolling()
@@ -958,11 +1024,8 @@ onBeforeUnmount(() => {
     resizeObserver.disconnect()
     resizeObserver = null
   }
-  if (art) {
-    art.destroy(false)
-    art = null
-  }
-  playerHost.value = null
+  // 彻底销毁（清 <video>、清容器），避免多次进出后残留实例占满 iOS 的媒体解码通道
+  void teardownPlayer()
 })
 </script>
 
@@ -1312,12 +1375,15 @@ onBeforeUnmount(() => {
   background: transparent;
 }
 
-/* 玻璃感控制栏：底部控制层改为深色半透明 + 背景模糊；
-   保留足够不透明度确保白色进度/时间在亮色画面下依然清晰。 */
+/* 玻璃感控制栏：底部控制层改为深色半透明渐变。
+   这里刻意不再使用 backdrop-filter：
+   iOS WebKit 对带 backdrop-filter 的元素会把它的子树一起做一次离屏合成，
+   实测表现为控制栏图标、时间文字发虚，且叠在画面上时整块看着「糊」；
+   纯渐变底色在亮画面下同样能保证白色进度/时间清晰，且没有合成开销。 */
 .reader-artplayer-container :deep(.art-video-player .art-bottom) {
-  background: linear-gradient(180deg, rgba(10, 10, 12, 0.32) 0%, rgba(10, 10, 12, 0.62) 100%) !important;
-  backdrop-filter: blur(12px) saturate(160%);
-  -webkit-backdrop-filter: blur(12px) saturate(160%);
+  background: linear-gradient(180deg, rgba(10, 10, 12, 0.45) 0%, rgba(10, 10, 12, 0.72) 100%) !important;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 /* 控制栏自定义按钮（全屏/选集，JS 注入的 .rv-glass-btn）：无底色，与播放画面融为一体 */
