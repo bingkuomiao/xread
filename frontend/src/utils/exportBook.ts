@@ -4,6 +4,7 @@ import { buildStorageFileName, buildEpubFileName, isLocalTxtBook, stripTitleMark
 import { cleanHtmlText, cleanExportedBody } from './cleanText'
 import { buildComicEpub, isComicContent, type ComicChapter } from './epubExport'
 import { isLocalBook } from './localBook'
+import { INTRO_PREFIX_RE, INTRO_AT_LINE_RE } from './introLabels'
 
 export interface ExportProgress {
   total: number
@@ -55,7 +56,8 @@ export function buildExportHeader(book: Book, options: { includeIntro?: boolean 
     let intro = cleanHtmlText(book.intro, { lineBreaks: true })
     if (intro) {
       // 简介统一加「简介：」前缀；若书源简介本身已带标签则先去掉，避免「简介：简介：xxx」。
-      intro = intro.replace(/^\s*(?:内容简介|内容提要|简要介绍|内容简介：|简介)\s*[:：]?\s*/i, '')
+      // 标签词库统一维护于 introLabels，覆盖「作品简介/内容导读」等各种叫法。
+      intro = intro.replace(INTRO_PREFIX_RE, '')
       if (intro) lines.push('', `简介：${intro}`)
     }
   }
@@ -83,9 +85,9 @@ function bodyStartsWithTitle(body: string, title: string): boolean {
  */
 function originalTextHasIntro(text: string): boolean {
   const head = (text ?? '').replace(/^\s+/, '').slice(0, 800)
-  // 识别原文常见的各种简介标签：内容简介/内容提要/简要介绍/内容介绍/简介/introduction，
+  // 识别原文自带的简介标签（词库见 introLabels，覆盖各种叫法），
   // 命中任一即认为原文已自带简介，书头不再重复添加（保留原文那一份）。
-  return /(?:^|\n)[ \t]*(?:内容简介|内容提要|简要介绍|内容介绍|简介|introduction)\s*[:：]/i.test(head)
+  return INTRO_AT_LINE_RE.test(head)
 }
 
 /**

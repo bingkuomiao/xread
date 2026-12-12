@@ -1,4 +1,5 @@
 import type { Book, SearchBook } from '../types'
+import { INTRO_KV_RE } from './introLabels'
 
 type BookLike = Pick<Book | SearchBook, 'origin' | 'bookUrl'>
 
@@ -321,7 +322,7 @@ export async function readTextHead(file: File, byteCount = 8000): Promise<string
   }
 }
 
-/** 从文本开头解析简介（标签：简介/内容简介/内容介绍；跨行收集，遇空行或章节标题停止）。 */
+/** 从文本开头解析简介（标签见 introLabels 词库；跨行收集，遇空行或章节标题停止）。 */
 export function parseIntroFromText(raw: string): string {
   const text = (raw || '').slice(0, 4000)
   const lines: string[] = []
@@ -332,7 +333,7 @@ export function parseIntroFromText(raw: string): string {
       if (collecting) break
       continue
     }
-    const m = t.match(/^(简介|内容简介|内容介绍|摘要|intro|introduction)\s*[:：]\s*(.*)$/i)
+    const m = INTRO_KV_RE.exec(t)
     if (m) {
       collecting = true
       if (m[2]?.trim()) lines.push(m[2].trim())

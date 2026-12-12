@@ -8,6 +8,8 @@
  *          解码 HTML 实体 → 压缩空白。
  */
 
+import { INTRO_HEADING_RE, INTRO_INLINE_RE } from './introLabels'
+
 const BLOCK_TAGS = 'p|div|li|h[1-6]|tr|section|article|ul|ol|table|blockquote'
 
 /** 常见 HTML 实体解码表（含常用中文场景） */
@@ -235,7 +237,7 @@ function isPromoLine(line: string): boolean {
  * 例如「内容简介」「简介:」「introduction」→ 整行丢弃。
  */
 function introHeadingMatch(line: string): boolean {
-  return /^\s*(?:内容介绍|内容简介|内容提要|简要介绍|简介|introduction)\s*[:：]?\s*$/i.test(line)
+  return INTRO_HEADING_RE.test(line)
 }
 
 /**
@@ -244,7 +246,7 @@ function introHeadingMatch(line: string): boolean {
  * 返回值与原行相同表示不是这种结构。
  */
 function stripInlineIntroHeading(line: string): string {
-  const m = line.match(/^\s*(?:内容介绍|内容简介|内容提要|简要介绍|简介|introduction)\s*[:：]\s*(.*)$/i)
+  const m = line.match(INTRO_INLINE_RE)
   if (!m) return line
   // 冒号后无内容（如「内容简介：」）交给 introHeadingMatch 整块处理；仅同行有正文时才去前缀。
   if (!m[1].trim()) return line
