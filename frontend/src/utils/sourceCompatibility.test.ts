@@ -70,12 +70,11 @@ describe('checkSourceCompatibility', () => {
     expect(codes(r)).toContain('WEBVIEW')
   })
 
-  it('列表 @tag 链判 B（可降级，不误判 C）', () => {
+  it('列表 @tag 链不再判 B（内核已原生支持下钻）', () => {
     const s = plainSource()
     s.ruleToc = { chapterList: '@tag.li@tag.a@text' }
     const r = checkSourceCompatibility(s)
-    expect(r.level).toBe('B')
-    expect(codes(r)).toContain('TAG_CHAIN')
+    expect(codes(r)).not.toContain('TAG_CHAIN')
   })
 
   it('正文规则用 @get 判 B', () => {

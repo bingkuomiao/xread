@@ -728,13 +728,20 @@ elementsType = "&&"
 
 默认模式下，按 `@` 分层，每层对上一层所有元素执行 `ElementsSingle.getElementsSingle()`。
 
-> **Rust 实现差异（重要）**：`select_list`（用于 `chapterList`、`bookList` 等"列表选择"场景）与上面的 Kotlin 语义**不同**。它只取 `@` 前**第一段**选择器，其余 `@` 段全部丢弃（`src/parser/html.rs` 的 `select_list`）。也就是说，列表规则 `class.w4-episode-list@tag.a` 在 Rust 实现中**只等价于** `class.w4-episode-list`，不会下钻到 `a`。
+> **Rust 实现（1.0.48.21 起）**：`select_list`（用于 `chapterList`、`bookList` 等"列表选择"场景）**已支持 `@` 逐段下钻**，与上面的 Kotlin 语义一致：`class.list@tag.a` 会先在文档里选出 `.list`，再在每个匹配元素内部继续选 `a`。
 >
-> 这在真实站点上会造成"目录退化 1 章"：若 `w4-episode-list` 是**外层容器**（真正的 `<a>` 在其内部的 `<div>` 里），列表只会命中那 1 个容器元素，随后 `chapterName="@title"` / `chapterUrl="@href"` 在容器上取不到属性，章节名为空、地址为空，目录只剩 1 条且不可用。实测（A123TV 多集详情页）确认：原规则命中 1 个 `div`，其 `title`/`href` 均为 `None`。
+> 与 Kotlin 的唯一差异是**逐元素回退**：某个元素下钻为空时，**保留该元素本身**而不是丢弃。这样既能兼容存量书源（`class.item@tag.a` 中 `item` 本身就是 `<a>` 的写法，严格分层会选到 0 条），也能保住章节列表里夹着的"第一卷"这类没有子链接的纯文本行。
 >
-> **正确写法**：列表/章节容器一律改写为**纯 CSS 后代选择器**（`@` 前只有一段、用空格表达层级），如 `.w4-episode-list a`。字段级取值（`chapterName`、`chapterUrl`、`coverUrl` 等，见 8.5 与 `select_text_from_element`）**支持**完整的 `@` 链式下钻，不受此限制。
+> 行为细节：
+> - 末段是**取值器**（`text` / `textNodes` / `ownText` / `html` / `all` / `attr[...]` / 裸属性名如 `href`）时不参与下钻，列表停在该段之前。
+> - 末段的索引（`@tag.a.-1`）作用在每层下钻结果上，即"每个父元素取最后一个 a"。
+> - 组合符 `&&` / `||` / `%%` 在 `@` 拆分**之前**判定，因此 `class.a@tag.li&&class.b` 的后半支不会被丢弃。
+> - 规则尾部的 `##正则##` 不参与选元素，解析前会被剥离。
+> - `ElementRef::select` 只选后代不含自身，与 Legado 分层语义一致；"容器即叶子"的情况由回退兜住。
+>
+> 早期版本（≤ 1.0.48.20）确实只取 `@` 前第一段，会导致"目录退化 1 章"：容器内的 `<a>` 选不到，`chapterName="@title"` / `chapterUrl="@href"` 在容器上取不到属性。若遇到老内核，可临时把列表规则改写成纯 CSS 后代选择器（如 `.w4-episode-list a`）规避。
 
-> **Rust 实现陷阱：`class.` 前缀 + 空格会被误拼成复合 class**。`legado_to_css` 对以 `class.` 开头的选择器会把空格分隔的多个 token 拼成"同一个元素上的多个 class"：`class.w4-episode-list a` → `.w4-episode-list.a`（命中 0 个）。因此带空格的层级选择器**必须写成纯 CSS**（点开头，如 `.w4-episode-list a`），不能写成 `class.xxx yyy`。同理 `tag.div ul li` 这类字母开头的标准 CSS 会原样返回、正常生效。
+> **Rust 实现陷阱：`class.` 前缀 + 空格会被误拼成复合 class**。`legado_to_css` 对以 `class.` 开头的选择器会把空格分隔的多个 token 拼成"同一个元素上的多个 class"：`class.w4-episode-list a` → `.w4-episode-list.a`（命中 0 个）。因此带空格的层级选择器**必须写成纯 CSS**（点开头，如 `.w4-episode-list a`），不能写成 `class.xxx yyy`。用 `@` 表达层级（`class.w4-episode-list@tag.a`）则不受此影响。同理 `tag.div ul li` 这类字母开头的标准 CSS 会原样返回、正常生效。
 
 CSS 模式下，直接对当前元素执行 `select(rule)`。
 
@@ -1170,7 +1177,7 @@ else:
 
 | 字段 | 行为 |
 | --- | --- |
-| `chapterList` | `getElements(listRule)`。**Rust 实现注意**：列表选择只取 `@` 前第一段，容器型选择器须写成纯 CSS 后代选择器（如 `.w4-episode-list a`），详见 8.3 的差异说明。 |
+| `chapterList` | `getElements(listRule)`。**Rust 实现**：列表规则支持 `@` 逐段下钻（含逐元素回退），`class.list@tag.a` 可直接使用；带空格的层级仍须写纯 CSS（`.list a`），详见 8.3。 |
 | `nextTocUrl` | `getStringList(nextTocUrl, isUrl=true)`，过滤等于当前 redirectUrl 的 URL。 |
 | `chapterName` | `getString(nameRule)`。非空才加入列表。 |
 | `chapterUrl` | `getString(urlRule)`，不立即补绝对 URL；章节对象后续通过 `getAbsoluteURL()` 使用 `baseUrl` 补。 |
@@ -1426,7 +1433,7 @@ $.data.name -> 书名
 
 ## 20. 已知兼容陷阱
 
-- **列表选择只取 `@` 前第一段（Rust 实现）**：`chapterList` / `bookList` 等列表规则中，`@` 之后的下钻段会被丢弃。`class.w4-episode-list@tag.a` 实际只等价于 `class.w4-episode-list`。若容器是外层 `div`、`<a>` 在内层，会导致"目录退化 1 章、章节名为空"。改写为纯 CSS 后代选择器 `.w4-episode-list a`。字段级取值（`chapterName`/`chapterUrl`/`coverUrl`）不受影响，仍支持 `@` 链。
+- **列表 `@` 链支持逐元素回退（Rust 实现）**：`chapterList` / `bookList` 等列表规则支持 `@` 逐段下钻；某元素下钻为空时保留元素自身，因此 `class.item@tag.a`（item 本身就是 `a`）不会变成 0 条。老内核（≤ 1.0.48.20）只取 `@` 前第一段，遇容器型结构会"目录退化 1 章"，可用纯 CSS 后代选择器 `.w4-episode-list a` 规避。字段级取值（`chapterName`/`chapterUrl`/`coverUrl`）一直支持 `@` 链。
 - **`class.` 前缀 + 空格 = 复合 class 陷阱**：`class.xxx yyy` 会被拼成 `.xxx.yyy`（同一元素多 class，命中 0 个）。带层级的请写纯 CSS `.xxx yyy`。
 - **`bookSourceType` 不决定播放**：后端仅存值；是否在阅读器内播放由正文中 m3u8/mp4 等媒体地址判定。前端兼容性检测按 `2`=漫画、`4`=影视识别，影视源应填 `4`。
 - **`content` 支持内联正则，也支持 `replaceRegex` 字段**：两种写法等价，推荐字段分离。

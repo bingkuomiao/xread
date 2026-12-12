@@ -63,27 +63,11 @@ const JAVA_IMPL = new Set([
   'timeFormat', 'toast', 'uuid', 'getAppVariant',
 ])
 
-// 可直接当 CSS 标签的 Legado @tag 后缀
-const TAG_NAMES = [
-  'li', 'dd', 'dt', 'a', 'div', 'span', 'p', 'tr', 'td', 'th',
-  'ul', 'ol', 'option', 'h1', 'h2', 'h3', 'h4', 'h5', 'img',
-  'section', 'article', 'dl', 'table', 'tbody', 'em', 'b', 'strong',
-]
-const TAG_CHAIN_RE = new RegExp(
-  `@(?:tag\\.)?(${[ ...TAG_NAMES ].sort((a, b) => b.length - a.length).join('|')})\\b`,
-  'i',
-)
-
 // 参与扫描的字段：规则对象 + URL + jsLib + 登录相关 + header
 const BLOB_KEYS = [
   'ruleSearch', 'ruleBookInfo', 'ruleToc', 'ruleContent', 'ruleExplore',
   'searchUrl', 'exploreUrl', 'jsLib', 'loginUi', 'loginCheckJs',
   'coverDecodeJs', 'header',
-]
-const LIST_FIELDS: [string, string][] = [
-  ['ruleToc', 'chapterList'],
-  ['ruleSearch', 'bookList'],
-  ['ruleExplore', 'bookList'],
 ]
 
 function asRecord(v: unknown): Record<string, unknown> {
@@ -120,13 +104,6 @@ function javaMethods(blob: string): string[] {
 
 function listValue(src: Record<string, unknown>, ruleKey: string, field: string): string {
   return str(asRecord(src[ruleKey])[field])
-}
-
-// 列表规则是否需要降级：含 @tag.li/@li 链，且不是 JS 规则、不含 ## / {{}} / css:
-function isTagChain(v: string): boolean {
-  if (!v || /<js>|@js:/.test(v)) return false
-  if (v.includes('##') || v.includes('{{') || v.includes('css:')) return false
-  return TAG_CHAIN_RE.test(v)
 }
 
 /**
@@ -179,15 +156,8 @@ export function checkSourceCompatibility(
   }
 
   // ── B：有风险 / 需人工确认 ─────────────────────────────────────────
-  const chains = LIST_FIELDS.filter(([rk, fld]) => isTagChain(listValue(src, rk, fld)))
-  if (chains.length) {
-    push({
-      code: 'TAG_CHAIN',
-      label: `列表使用 @tag 链 (${chains.map(([rk]) => rk).join('、')})`,
-      detail: 'XRead 的列表选择只取 @ 前第一段，其余丢弃，目录容易退化成 1 章；可改写为 CSS 后代选择器。',
-      level: 'B',
-    })
-  }
+  // 列表 @tag 链（class.list@tag.a）自内核 1.0.48.21 起已原生支持
+  //（列表入口按 @ 逐段下钻，下钻为空时回退保留元素本身），不再作为风险项告警。
   const contentBlob = flatten(src.ruleContent)
   if (/@get:\{|@put:\{/.test(contentBlob)) {
     push({

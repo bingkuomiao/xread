@@ -202,7 +202,7 @@ export async function runDeepTest(
     return finish('fail')
   }
   if (chapters.length === 1) {
-    push('toc', 'warn', '目录仅 1 章（疑似 @tag 链 / 规则退化），继续测正文', s3.ms)
+    push('toc', 'warn', '目录仅 1 章（疑似规则退化），继续测正文', s3.ms)
   } else {
     push('toc', 'pass', `共 ${chapters.length} 章`, s3.ms)
   }

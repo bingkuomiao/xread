@@ -405,26 +405,130 @@ fn expand_range(len: usize, start: Option<i32>, end: Option<i32>, step: i32) -> 
     indices
 }
 
-/// Select elements with Legado rule syntax
+/// 常见 HTML 标签名，用于判断 `@` 某一段的裸词是"选元素"还是"取值器"
+const HTML_TAGS: &[&str] = &[
+    "a", "abbr", "article", "aside", "audio", "b", "blockquote", "body", "br", "button",
+    "dd", "div", "dl", "dt", "em", "figcaption", "figure", "footer", "form", "h1", "h2",
+    "h3", "h4", "h5", "h6", "head", "header", "hr", "i", "iframe", "img", "input", "label",
+    "li", "link", "main", "meta", "nav", "ol", "option", "p", "pre", "section", "select",
+    "small", "source", "span", "strong", "table", "tbody", "td", "textarea", "th", "thead",
+    "title", "tr", "u", "ul", "video",
+];
+
+/// Select elements with Legado rule syntax.
+///
+/// 列表入口支持 `@` 链式下钻：`class.list@tag.a` 先在文档里选出 `.list`，再在每个
+/// 匹配元素内部继续选 `a`。为兼容存量书源，某个元素下钻为空时**回退保留该元素本身**
+/// ——既覆盖 `class.item@tag.a` 中 item 本身就是 `<a>` 的写法，也保住章节列表里夹着
+/// 的「第一卷」这类没有子链接的纯文本行。末段的取值器（`text`/`href`/`attr[...]` 等）
+/// 不参与下钻，列表到该段为止。
 pub fn select_list<'a>(doc: &'a Html, selector: &str) -> Vec<ElementRef<'a>> {
     let selector = selector.trim();
 
-    // Split by @ first to get the base selector (handle @@ separately in text extraction)
+    // `@@` 是多值拼接，列表选择只取第一支
     let sel_text = selector.split("@@").next().unwrap_or(selector).trim();
-    let split = split_top_level(sel_text, &["@"]);
-    let sel_text = split
-        .parts
-        .first()
-        .map(String::as_str)
-        .unwrap_or(sel_text)
-        .trim();
 
-    // Handle list combination operators at the top level
-    if sel_text.contains("&&") || sel_text.contains("||") || sel_text.contains("%%") {
+    // 组合符必须在 `@` 拆分之前判定，否则 `class.a@tag.li&&class.b` 会丢掉后半支
+    if has_list_combination(sel_text) {
         return select_with_combination(doc, sel_text);
     }
 
-    collect_matches(doc, &parse_selector_with_index(sel_text))
+    select_list_chain(doc, sel_text)
+}
+
+/// 顶层是否含列表组合符（忽略 `##正则##` 内部，避免正则里的 `&&`/`||` 被误判）
+fn has_list_combination(rule: &str) -> bool {
+    let head = rule.split("##").next().unwrap_or(rule);
+    split_top_level(head, &["&&", "||", "%%"]).parts.len() > 1
+}
+
+/// 单支列表规则：按 `@` 逐段下钻
+fn select_list_chain<'a>(doc: &'a Html, rule: &str) -> Vec<ElementRef<'a>> {
+    // 列表规则后的 `##正则##替换##` 不参与选元素，先剥掉，避免污染末段解析
+    let rule = rule.split("##").next().unwrap_or(rule).trim();
+    let parts = split_top_level(rule, &["@"]).parts;
+    let mut segments = parts
+        .iter()
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty());
+
+    let Some(root) = segments.next() else {
+        return Vec::new();
+    };
+
+    let mut current = collect_matches(doc, &parse_selector_with_index(root));
+    if current.is_empty() {
+        return current;
+    }
+
+    for segment in segments {
+        if !is_element_selector(segment) {
+            break;
+        }
+        let parsed = parse_selector_with_index(segment);
+        current = drill_into(current, &parsed);
+        if current.is_empty() {
+            break;
+        }
+    }
+
+    current
+}
+
+/// 把一批元素按下一段规则向下钻一层；钻不到的元素保留自身（兼容"容器即叶子"）
+fn drill_into<'a>(
+    parents: Vec<ElementRef<'a>>,
+    selector: &ParsedSelector,
+) -> Vec<ElementRef<'a>> {
+    // 选择器只编译一次，避免在成百上千个父元素上重复解析
+    let compiled = match &selector.base {
+        SelectorBase::Css(css) => Selector::parse(css).ok(),
+        _ => None,
+    };
+
+    let mut out = Vec::with_capacity(parents.len());
+    for parent in parents {
+        // scraper 的 ElementRef::select 只选后代、不含自身，与 Legado 分层语义一致
+        let children = match (&selector.base, compiled.as_ref()) {
+            (SelectorBase::Css(_), Some(sel)) => {
+                apply_indices(parent.select(sel).collect(), selector)
+            }
+            _ => collect_matches_from_element(parent, selector),
+        };
+        if children.is_empty() {
+            out.push(parent);
+        } else {
+            out.extend(children);
+        }
+    }
+    out
+}
+
+/// 判断 `@` 的某一段是"选元素"还是"取值的提取器"
+fn is_element_selector(segment: &str) -> bool {
+    let segment = segment.trim();
+    if segment.is_empty() {
+        return false;
+    }
+    if segment.starts_with("attr[") {
+        return false;
+    }
+    if matches!(segment, "text" | "textNodes" | "ownText" | "html" | "all") {
+        return false;
+    }
+    if segment == "children" {
+        return true;
+    }
+    // 带结构标记的一定是选择器（tag. / class. / id. / text. / .x / #x / [attr] / 后代空格）
+    if segment.contains(' ')
+        || segment.contains('.')
+        || segment.contains('#')
+        || segment.contains('[')
+    {
+        return true;
+    }
+    // 裸词：认得出是 HTML 标签才当选择器，其余（href/src/data-src…）按取值器处理
+    HTML_TAGS.contains(&segment.to_ascii_lowercase().as_str())
 }
 
 /// Handle list combination operators
@@ -436,11 +540,11 @@ fn select_with_combination<'a>(doc: &'a Html, rule: &str) -> Vec<ElementRef<'a>>
         return vec![];
     }
 
-    let mut result = select_list_simple(doc, &rules[0]);
+    let mut result = select_list_chain(doc, &rules[0]);
     let operator = split.delimiter.as_deref().unwrap_or("");
 
     for next_rule in rules.iter().skip(1) {
-        let next_results = select_list_simple(doc, next_rule);
+        let next_results = select_list_chain(doc, next_rule);
 
         match operator {
             "&&" => {
@@ -469,11 +573,6 @@ fn select_with_combination<'a>(doc: &'a Html, rule: &str) -> Vec<ElementRef<'a>>
     }
 
     result
-}
-
-/// Simple select without combination operators
-fn select_list_simple<'a>(doc: &'a Html, selector: &str) -> Vec<ElementRef<'a>> {
-    collect_matches(doc, &parse_selector_with_index(selector))
 }
 
 /// Extract text from element with various Legado extractors
@@ -879,5 +978,106 @@ mod tests {
             Some("abc".to_string())
         );
         assert_eq!(select_text(&doc, "a@href"), Some("/book/1".to_string()));
+    }
+
+    // ── 列表 @ 链式下钻 ──────────────────────────────────────────────
+
+    #[test]
+    fn test_select_list_drills_into_container() {
+        // A123TV 场景：w4-episode-list 是外层容器，<a> 在里面的 div.w 中
+        let html = r#"<div class="w4-episode-list w4-scroll"><div class="w">
+            <a href="/v/x/1.html" title="第01集">第01集</a>
+            <a href="/v/x/2.html" title="第02集">第02集</a>
+            <a href="/v/x/3.html" title="第03集">第03集</a>
+        </div></div>"#;
+        let doc = parse_document(html);
+
+        let items = select_list(&doc, "class.w4-episode-list@tag.a");
+        assert_eq!(items.len(), 3, "应下钻进容器，选中全部 3 个 <a>");
+        let titles: Vec<_> = items.iter().filter_map(|el| el.value().attr("title")).collect();
+        assert_eq!(titles, vec!["第01集", "第02集", "第03集"]);
+    }
+
+    #[test]
+    fn test_select_list_keeps_leaf_when_drill_empty() {
+        // 存量写法：class.item 本身就是 <a>，下钻 <a> 为空时必须回退保留自身
+        let html = r#"<ul>
+            <li><a class="item" href="/b/1">1</a></li>
+            <li><a class="item" href="/b/2">2</a></li>
+        </ul>"#;
+        let doc = parse_document(html);
+
+        let items = select_list(&doc, "class.item@tag.a");
+        assert_eq!(items.len(), 2, "下钻为空应回退，不能变成 0 条");
+        assert_eq!(items[0].value().attr("href"), Some("/b/1"));
+    }
+
+    #[test]
+    fn test_select_list_keeps_rows_without_children() {
+        // 目录里夹着没有子链接的卷标题行，不能被下钻吃掉
+        let html = r#"<div class="list">
+            <div class="row"><a href="/c/1">第1章</a></div>
+            <div class="row"><span>第一卷 风起</span></div>
+            <div class="row"><a href="/c/2">第2章</a></div>
+        </div>"#;
+        let doc = parse_document(html);
+
+        let items = select_list(&doc, "class.row@tag.a");
+        assert_eq!(items.len(), 3, "2 个 <a> + 1 个回退保留的卷标题行");
+        assert_eq!(items[0].value().name(), "a");
+        assert_eq!(items[1].value().name(), "div");
+        assert_eq!(items[2].value().name(), "a");
+    }
+
+    #[test]
+    fn test_select_list_chain_applies_index() {
+        let html = r#"<div class="list"><a href="/1">1</a><a href="/2">2</a><a href="/3">3</a></div>"#;
+        let doc = parse_document(html);
+
+        let items = select_list(&doc, "class.list@tag.a.-1");
+        assert_eq!(items.len(), 1, "索引应作用在每一层下钻结果上");
+        assert_eq!(items[0].value().attr("href"), Some("/3"));
+    }
+
+    #[test]
+    fn test_select_list_stops_at_extractor() {
+        // 末段是取值器，不应被当成标签去下钻
+        let html = r#"<div class="list"><a href="/1">1</a><a href="/2">2</a></div>"#;
+        let doc = parse_document(html);
+
+        let items = select_list(&doc, "class.list@href");
+        assert_eq!(items.len(), 1, "取值器段不参与下钻，列表停在上层");
+        assert_eq!(items[0].value().name(), "div");
+    }
+
+    #[test]
+    fn test_select_list_combination_keeps_trailing_branch() {
+        // && 在 @ 之后也必须保留后半支
+        let html = r#"<div class="a"><ul><li>1</li><li>2</li></ul></div>
+                      <div class="b"><span>X</span></div>"#;
+        let doc = parse_document(html);
+
+        let items = select_list(&doc, "class.a@tag.li&&class.b");
+        assert_eq!(items.len(), 3, "2 个 li + 1 个 span");
+    }
+
+    #[test]
+    fn test_select_list_ignores_combination_inside_regex() {
+        // 正则里的 && 不能被误判为组合符
+        let html = r#"<div class="list"><a href="/1">A&&B</a></div>"#;
+        let doc = parse_document(html);
+
+        let items = select_list(&doc, "class.list@tag.a##^####");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].value().name(), "a");
+    }
+
+    #[test]
+    fn test_select_list_bare_tag_drills() {
+        let html = r#"<ul class="list"><li>1</li><li>2</li></ul>"#;
+        let doc = parse_document(html);
+
+        let items = select_list(&doc, "class.list@li");
+        assert_eq!(items.len(), 2, "裸标签名 li 应能下钻");
     }
 }
