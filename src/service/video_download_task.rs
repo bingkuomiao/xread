@@ -183,18 +183,29 @@ impl TaskTable {
     }
 
     /// 清理超时/过期任务的结果文件与临时目录。
-    /// - 完成/失败/取消的任务：保留 10 分钟（供下载），之后删除文件。
+    /// - **已完成**：保留 1 小时。转码本身只要一两分钟，用户往往还要看完这一集才来点保存，
+    ///   太久以前是 10 分钟就删，导致「明明转好了，再点下载又从头转一遍」。
+    /// - 失败/取消：保留 10 分钟（仅用于回看错误信息）。
     /// - 一直卡在 Pending/Running 超过 10 分钟：强制删除（异常兜底）。
     pub fn cleanup_expired(&self) {
-        let ttl = std::time::Duration::from_secs(600);
         let now = Instant::now();
         let mut to_remove: Vec<String> = Vec::new();
         let mut dirs_to_delete: Vec<std::path::PathBuf> = Vec::new();
         {
             let tasks = self.tasks.read().unwrap();
             for (id, e) in tasks.iter() {
-                let terminal = matches!(e.status, TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled);
-                let expired = now.duration_since(if terminal { e.updated_at } else { e.created_at }) > ttl;
+                let ttl = match e.status {
+                    TaskStatus::Done => std::time::Duration::from_secs(3600),
+                    TaskStatus::Failed | TaskStatus::Cancelled => {
+                        std::time::Duration::from_secs(600)
+                    }
+                    _ => std::time::Duration::from_secs(600),
+                };
+                let ttl_from = match e.status {
+                    TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled => e.updated_at,
+                    _ => e.created_at,
+                };
+                let expired = now.duration_since(ttl_from) > ttl;
                 if expired {
                     if let Some(dir) = &e.work_dir {
                         dirs_to_delete.push(dir.clone());

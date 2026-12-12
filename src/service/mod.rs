@@ -3,6 +3,7 @@ pub mod ai_model_service;
 pub mod book_group_service;
 pub mod book_service;
 pub mod book_source_service;
+pub mod hls_prefetch;
 pub mod json_document_service;
 pub mod local_book_data;
 pub mod local_epub_book;

@@ -14,7 +14,7 @@
 use axum::{
     body::Body,
     extract::{Query, State},
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -30,12 +30,15 @@ use url::Url;
 
 use crate::api::{auth::AuthContext, AppState};
 use crate::error::error::{ApiResponse, AppError};
+use crate::service::hls_prefetch::{prefetch_hls, DEFAULT_CONCURRENCY};
 use crate::service::video_download_task::{
     first_variant_url, parse_m3u8_duration, task_table, TaskStatus,
 };
 
-/// 单个转码任务的最长时长（防卡死）。HLS 整片合并通常几十秒，5 分钟足够宽松。
-const CONVERT_TIMEOUT_SECS: u64 = 300;
+/// 单个转码任务的最长时长（防卡死）。
+/// 现在下载阶段是并发拉分片、后面只做 -c copy 重封装，整部剧集通常 1~3 分钟；
+/// 放宽到 15 分钟兜住慢速源站上的长视频，避免正常任务被误杀。
+const CONVERT_TIMEOUT_SECS: u64 = 900;
 /// 同时进行的转码任务上限（ffmpeg 是 CPU 密集，限制并发保护服务）。
 const MAX_CONCURRENT_CONVERT: usize = 2;
 
@@ -246,18 +249,29 @@ async fn probe_total_duration(
     parse_m3u8_duration(&text)
 }
 
-/// 由 ffmpeg 输出时间戳与总时长计算真实百分比（0-100，单调递增由 TaskTable 保证）。
-/// total_duration<=0（如直链）时返回 0，由前端走不确定进度。
-fn compute_progress_percent(out_time_us: u64, total_duration: f64) -> u8 {
-    if total_duration <= 0.0 {
-        return 0;
-    }
-    let pct = (out_time_us as f64) / (total_duration * 1_000_000.0) * 100.0;
-    pct.round().clamp(0.0, 99.0) as u8
+/// 把一段进度（0-100）映射到整体进度的 `[lo, hi]` 区间。
+///
+/// 现在一次下载分两个阶段：先并发拉分片（0→70），再 ffmpeg 重封装（70→99），
+/// 两个阶段各自上报自己的 0-100，由本函数拼成一条连续的总体进度。
+fn scale_progress(pct_0_100: f64, lo: u8, hi: u8) -> u8 {
+    let p = pct_0_100.clamp(0.0, 100.0) / 100.0;
+    let v = lo as f64 + p * (hi.saturating_sub(lo)) as f64;
+    v.round().clamp(0.0, 99.0) as u8
 }
 
-/// 构造 ffmpeg 命令（复用同步/任务制流程）。
-fn build_ffmpeg_command(req: &ConvertVideoRequest, url: &Url, out_path: &Path) -> Command {
+/// 由 ffmpeg 输出时间戳与总时长计算真实百分比。
+/// total_duration<=0（如直链）时返回 `lo`，由前端走不确定进度。
+fn compute_progress_percent(out_time_us: u64, total_duration: f64, lo: u8, hi: u8) -> u8 {
+    if total_duration <= 0.0 {
+        return lo;
+    }
+    let pct = (out_time_us as f64) / (total_duration * 1_000_000.0) * 100.0;
+    scale_progress(pct, lo, hi)
+}
+
+/// 构造 ffmpeg 命令。
+/// `input` 可能是远程 m3u8 地址，也可能是预取后生成的**本地** playlist 路径。
+fn build_ffmpeg_command(req: &ConvertVideoRequest, input: &str, out_path: &Path) -> Command {
     let ffmpeg = locate_ffmpeg();
     let mut cmd = Command::new(ffmpeg);
     cmd.arg("-hide_banner")
@@ -278,7 +292,7 @@ fn build_ffmpeg_command(req: &ConvertVideoRequest, url: &Url, out_path: &Path) -
     }
     cmd.args(HLS_FETCH_ARGS)
         .arg("-i")
-        .arg(url.as_str())
+        .arg(input)
         .arg("-c")
         .arg("copy")
         .arg("-movflags")
@@ -339,6 +353,7 @@ async fn run_convert_task(
     mut cmd: Command,
     out_path: PathBuf,
     total_duration: f64,
+    progress_span: (u8, u8),
     cancel_flag: Arc<std::sync::atomic::AtomicBool>,
     cancel_notify: Arc<tokio::sync::Notify>,
     _permit: tokio::sync::OwnedSemaphorePermit,
@@ -401,7 +416,12 @@ async fn run_convert_task(
                         // 解析 out_time_us=12345678 → 进度百分比
                         if let Some(rest) = line.strip_prefix("out_time_us=") {
                             if let Ok(us) = rest.trim().parse::<u64>() {
-                                let pct = compute_progress_percent(us, total_duration);
+                                let pct = compute_progress_percent(
+                                    us,
+                                    total_duration,
+                                    progress_span.0,
+                                    progress_span.1,
+                                );
                                 if pct > 0 {
                                     table.set_progress(&task_id, pct);
                                 }
@@ -465,6 +485,59 @@ async fn run_convert_task(
     }
 }
 
+/// 预取阶段：并发把 m3u8 分片抓到本地，进度映射到整体 0-70。
+///
+/// 返回 `(本地 playlist 路径, 总时长)`；返回 None 表示预取不可用，调用方回退远程直连。
+async fn prefetch_stage(
+    task_id: &str,
+    url: &Url,
+    req: &ConvertVideoRequest,
+    work_dir: &Path,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) -> Option<(String, f64)> {
+    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(10))
+        .pool_max_idle_per_host(DEFAULT_CONCURRENCY * 2)
+        .build()
+        .ok()?;
+
+    let table = task_table();
+    let tid = task_id.to_string();
+    let progress = Arc::new(move |pct: u8| {
+        table.set_progress(&tid, scale_progress(pct as f64, 0, 70));
+    });
+
+    match prefetch_hls(
+        &client,
+        url,
+        req.referer.as_deref(),
+        req.user_agent.as_deref(),
+        work_dir,
+        DEFAULT_CONCURRENCY,
+        progress,
+    )
+    .await
+    {
+        Ok(res) => {
+            tracing::info!(
+                task_id = task_id,
+                segments = res.segments,
+                duration = res.duration,
+                "HLS 分片预取完成，改由本地分片重封装"
+            );
+            Some((res.playlist.to_string_lossy().into_owned(), res.duration))
+        }
+        Err(e) => {
+            tracing::warn!(task_id = task_id, error = %e, "HLS 分片预取不可用，回退 ffmpeg 直连");
+            None
+        }
+    }
+}
+
 /// 启动转换任务：立即返回 taskId，后台跑 ffmpeg。
 pub async fn convert_video_to_mp4(
     State(state): State<AppState>,
@@ -490,14 +563,9 @@ pub async fn convert_video_to_mp4(
     );
     let task_id = task_table().create(file_name.clone(), owner);
 
-    // 解析总时长（仅 m3u8 有意义；直链则不探测，避免把整个视频 GET 成文本，前端走不确定进度）
+    // 仅 m3u8 需要预取/探测时长；直链不做探测，避免把整个视频 GET 成文本，前端走不确定进度
     let is_m3u8 = url.path().to_ascii_lowercase().ends_with(".m3u8")
         || url.as_str().to_ascii_lowercase().contains(".m3u8?");
-    let total_duration = if is_m3u8 {
-        probe_total_duration(&url, req.referer.as_deref(), req.user_agent.as_deref()).await
-    } else {
-        0.0
-    };
 
     let work_dir = std::env::temp_dir().join(format!("xread-vdl-{}", task_id));
     tokio::fs::create_dir_all(&work_dir)
@@ -505,36 +573,83 @@ pub async fn convert_video_to_mp4(
         .map_err(|e| AppError::Internal(anyhow::anyhow!("创建临时目录失败: {}", e)))?;
     task_table().set_work_dir(&task_id, work_dir.clone());
     let out_path = work_dir.join("out.mp4");
-    let cmd = build_ffmpeg_command(&req, &url, &out_path);
     let (cancel_flag, cancel_notify) = task_table()
         .cancel_handles(&task_id)
         .expect("刚创建的任务应存在");
 
+    // 请求参数整体搬进后台任务（探测/预取/转码都在里面做，接口立即返回 taskId）
+    let req_owned = ConvertVideoRequest {
+        url: req.url.clone(),
+        referer: req.referer.clone(),
+        user_agent: req.user_agent.clone(),
+        filename: req.filename.clone(),
+    };
     let tid = task_id.clone();
+    let cancel_for_prefetch = cancel_flag.clone();
+    let work_dir_for_task = work_dir.clone();
+
     tokio::spawn(async move {
-        // 整体超时兜底：防止 ffmpeg 卡死导致任务永不结束
-        match tokio::time::timeout(
-            Duration::from_secs(CONVERT_TIMEOUT_SECS),
+        let tid_task = tid.clone();
+        let convert = async move {
+            // ① 预取阶段：m3u8 先并发把分片拉到本地（占整体进度 0-70）
+            let (input, total_duration, span) = if is_m3u8 {
+                match prefetch_stage(
+                    &tid_task,
+                    &url,
+                    &req_owned,
+                    &work_dir_for_task,
+                    cancel_for_prefetch,
+                )
+                .await
+                {
+                    Some((local_playlist, duration)) => (local_playlist, duration, (70u8, 99u8)),
+                    None => {
+                        // 预取不可用（结构不支持 / 网络错误）：回退成 ffmpeg 直连远程 m3u8，
+                        // 与改造前的行为完全一致，不会让原本能下的源变成失败。
+                        let duration = probe_total_duration(
+                            &url,
+                            req_owned.referer.as_deref(),
+                            req_owned.user_agent.as_deref(),
+                        )
+                        .await;
+                        (url.to_string(), duration, (0u8, 99u8))
+                    }
+                }
+            } else {
+                (url.to_string(), 0.0, (0u8, 99u8))
+            };
+
+            // 预取期间可能已被用户取消，别再白跑 ffmpeg
+            if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                task_table().set_status(&tid_task, TaskStatus::Cancelled);
+                return;
+            }
+
+            // ② 重封装阶段：ffmpeg -c copy（本地分片或远程流），占 70-99
+            let cmd = build_ffmpeg_command(&req_owned, &input, &out_path);
             run_convert_task(
-                tid.clone(),
+                tid_task.clone(),
                 cmd,
                 out_path,
                 total_duration,
+                span,
                 cancel_flag,
                 cancel_notify,
                 permit,
-            ),
-        )
-        .await
+            )
+            .await;
+        };
+
+        // 整体超时兜底：防止 ffmpeg 卡死导致任务永不结束
+        if tokio::time::timeout(Duration::from_secs(CONVERT_TIMEOUT_SECS), convert)
+            .await
+            .is_err()
         {
-            Ok(()) => {}
-            Err(_) => {
-                let table = task_table();
-                table.fail(&tid, "转换超时，请稍后重试".to_string());
-                if let Some(e) = table.get(&tid) {
-                    if let Some(dir) = e.work_dir {
-                        let _ = tokio::fs::remove_dir_all(&dir).await;
-                    }
+            let table = task_table();
+            table.fail(&tid, "转换超时，请稍后重试".to_string());
+            if let Some(e) = table.get(&tid) {
+                if let Some(dir) = e.work_dir {
+                    let _ = tokio::fs::remove_dir_all(&dir).await;
                 }
             }
         }
@@ -560,11 +675,46 @@ pub async fn convert_video_progress(
     })))
 }
 
-/// 转换完成后流式返回 mp4 文件。
+/// 解析单区间 `Range: bytes=a-b`，返回闭区间 `(start, end)`。
+/// 支持 `bytes=100-`、`bytes=-500`（尾部）三种常见写法；不合法返回 None（按整文件返回）。
+fn parse_range(raw: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let spec = raw.trim().strip_prefix("bytes=")?.split(',').next()?.trim();
+    let (a, b) = spec.split_once('-')?;
+    if a.is_empty() {
+        let suffix: u64 = b.trim().parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+    let start: u64 = a.trim().parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if b.trim().is_empty() {
+        total - 1
+    } else {
+        b.trim().parse::<u64>().ok()?.min(total - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// 转换完成后流式返回 mp4 文件（支持 Range 断点续传）。
+///
+/// 手机上下载几百 MB 的视频，网络一抖就会中断；支持 Range 后浏览器/下载器可以续传，
+/// 播放器也能边下边播。前端不再把整份文件读成 Blob，而是直接导航到这个地址流式落盘。
 pub async fn convert_video_result(
     State(state): State<AppState>,
     auth: AuthContext,
     Query(q): Query<TaskQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let owner = resolve_owner(&state, &auth).await?;
     let entry = task_table()
@@ -581,14 +731,33 @@ pub async fn convert_video_result(
         .map_err(|e| AppError::Internal(anyhow::anyhow!("读取转换结果失败: {}", e)))?
         .len();
 
-    let file = tokio::fs::File::open(&out_path)
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_range(v, total));
+
+    let (start, end) = range.unwrap_or((0, total.saturating_sub(1)));
+    let content_len = if total == 0 { 0 } else { end - start + 1 };
+
+    let mut file = tokio::fs::File::open(&out_path)
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("打开转换结果失败: {}", e)))?;
-    let stream = ReaderStream::new(file);
+    if start > 0 {
+        use tokio::io::AsyncSeekExt;
+        file.seek(std::io::SeekFrom::Start(start))
+            .await
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("定位转换结果失败: {}", e)))?;
+    }
+    // take 限长：Range 请求只发这一段；整文件请求 start=0、len=total
+    let stream = ReaderStream::new(tokio::io::AsyncReadExt::take(file, content_len));
     let body = Body::from_stream(stream);
 
     let mut resp = Response::new(body);
-    *resp.status_mut() = StatusCode::OK;
+    *resp.status_mut() = if range.is_some() {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("video/mp4"),
@@ -597,8 +766,17 @@ pub async fn convert_video_result(
     if let Ok(dv) = HeaderValue::from_str(&disposition) {
         resp.headers_mut().insert(header::CONTENT_DISPOSITION, dv);
     }
-    if let Ok(len) = HeaderValue::from_str(&total.to_string()) {
+    if let Ok(len) = HeaderValue::from_str(&content_len.to_string()) {
         resp.headers_mut().insert(header::CONTENT_LENGTH, len);
+    }
+    resp.headers_mut().insert(
+        header::ACCEPT_RANGES,
+        HeaderValue::from_static("bytes"),
+    );
+    if range.is_some() {
+        if let Ok(cr) = HeaderValue::from_str(&format!("bytes {}-{}/{}", start, end, total)) {
+            resp.headers_mut().insert(header::CONTENT_RANGE, cr);
+        }
     }
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -676,14 +854,37 @@ mod tests {
 
     #[test]
     fn compute_progress_percent_maps_time_to_0_99() {
-        // 12 秒总时长：3 秒→25%，10.5 秒→88%
-        assert_eq!(compute_progress_percent(3_000_000, 12.0), 25);
-        assert_eq!(compute_progress_percent(10_500_000, 12.0), 88);
+        // 12 秒总时长：3 秒→25%，10.5 秒→87%（87.5% × 99）
+        assert_eq!(compute_progress_percent(3_000_000, 12.0, 0, 99), 25);
+        assert_eq!(compute_progress_percent(10_500_000, 12.0, 0, 99), 87);
         // 上限钳制到 99（100 仅在 Done 时置）
-        assert_eq!(compute_progress_percent(20_000_000, 12.0), 99);
-        // 未知时长（直链）返回 0
-        assert_eq!(compute_progress_percent(5_000_000, 0.0), 0);
-        assert_eq!(compute_progress_percent(5_000_000, -1.0), 0);
+        assert_eq!(compute_progress_percent(20_000_000, 12.0, 0, 99), 99);
+        // 未知时长（直链）返回区间下界
+        assert_eq!(compute_progress_percent(5_000_000, 0.0, 0, 99), 0);
+        assert_eq!(compute_progress_percent(5_000_000, -1.0, 70, 99), 70);
+    }
+
+    #[test]
+    fn compute_progress_percent_respects_span() {
+        // 预取占 0-70，ffmpeg 重封装占 70-99：两段拼成一条连续进度
+        assert_eq!(compute_progress_percent(0, 12.0, 70, 99), 70);
+        assert_eq!(compute_progress_percent(6_000_000, 12.0, 70, 99), 85);
+        assert_eq!(compute_progress_percent(12_000_000, 12.0, 70, 99), 99);
+    }
+
+    #[test]
+    fn parse_range_handles_common_forms() {
+        assert_eq!(parse_range("bytes=0-99", 1000), Some((0, 99)));
+        assert_eq!(parse_range("bytes=100-", 1000), Some((100, 999)));
+        assert_eq!(parse_range("bytes=-100", 1000), Some((900, 999)));
+        // 越界/非法：交给调用方回退整文件
+        assert_eq!(parse_range("bytes=2000-", 1000), None);
+        assert_eq!(parse_range("bytes=-0", 1000), None);
+        assert_eq!(parse_range("items=0-1", 1000), None);
+        assert_eq!(parse_range("bytes=5-1", 1000), None);
+        assert_eq!(parse_range("bytes=0-99", 0), None);
+        // 结束位置超过文件长度时按文件尾截断
+        assert_eq!(parse_range("bytes=990-5000", 1000), Some((990, 999)));
     }
 
     #[test]

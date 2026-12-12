@@ -4,7 +4,7 @@
       <div
         v-if="props.title"
         class="reader-video-title"
-        :class="{ 'is-hidden': titleHidden }"
+        :class="{ 'is-hidden': !controlsShown }"
       >
         <span class="reader-video-title-text">{{ props.title }}</span>
       </div>
@@ -13,7 +13,7 @@
       <Teleport :to="playerHost" :disabled="!playerHost">
         <button
           class="rv-close-btn"
-          :class="{ 'is-hidden': !controlsVisible }"
+          :class="{ 'is-hidden': !controlsShown }"
           aria-label="关闭视频返回书架"
           @click.stop="emit('goHome')"
         >
@@ -25,7 +25,7 @@
         <!-- 右上角更多：从底部控制栏移出，点它唤出画面/速度/开关面板。跟随控制层显隐 -->
         <button
           class="rv-more-top-btn"
-          :class="{ 'is-hidden': !controlsVisible }"
+          :class="{ 'is-hidden': !controlsShown }"
           aria-label="更多设置"
           @click.stop="toggleMorePanel"
         >
@@ -65,7 +65,7 @@
            这样原生全屏时它随全屏元素一起显示（否则作为兄弟节点会被浏览器隐藏） -->
       <Teleport :to="playerHost" :disabled="!playerHost">
         <div v-if="morePanelVisible" class="rv-more-backdrop" @click.stop="closeMorePanel"></div>
-        <div v-if="morePanelVisible" class="rv-more-panel rv-glass" :class="{ 'is-hidden': !controlsVisible }" @click.stop>
+        <div v-if="morePanelVisible" class="rv-more-panel rv-glass" :class="{ 'is-hidden': !controlsShown }" @click.stop>
           <!-- 画面：最上面 -->
           <div class="rv-more-group">
             <div class="rv-more-title">画面</div>
@@ -101,7 +101,7 @@
 
         <!-- 选集面板：从「更多」里独立出来，由控制栏的选集图标唤出 -->
         <div v-if="catalogPanelVisible" class="rv-catalog-backdrop" @click.stop="closeCatalogPanel"></div>
-        <div v-if="catalogPanelVisible" class="rv-catalog-panel rv-glass" :class="{ 'is-hidden': !controlsVisible }" @click.stop>
+        <div v-if="catalogPanelVisible" class="rv-catalog-panel rv-glass" :class="{ 'is-hidden': !controlsShown }" @click.stop>
           <div class="rv-more-title">选集</div>
           <div class="rv-catalog-list">
             <button :disabled="!props.hasPrev" @click="onMorePrev">上一集</button>
@@ -121,7 +121,15 @@ import type Artplayer from 'artplayer'
 import type Hls from 'hls.js'
 import { buildAuthHeaderValues } from '../../utils/secureAccess'
 import { buildVideoFileName } from '../../utils/localBook'
-import { isBackgroundTaskActive } from '../../utils/videoDownloadSession'
+import {
+  getDownloadSession,
+  rememberDownloadSession,
+  forgetDownloadSession,
+  isSessionActive,
+  shouldResumeSession,
+  type DownloadPhase,
+  type DownloadSession,
+} from '../../utils/videoDownloadSession'
 
 const props = withDefaults(
   defineProps<{
@@ -190,20 +198,42 @@ const videoRatio = ref<number | null>(null)
 const boxWidth = ref<number | null>(null)
 const boxHeight = ref<number | null>(null)
 
-const titleHidden = ref(false)
-// 控制层是否可见：由 ArtPlayer 的 control 事件驱动。
-// 顶部关闭/更多按钮、底部选集/全屏按钮统一跟随它显隐——一起出现、一起隐藏，
-// 彻底避免「上面按钮显示、下面控制栏隐藏」这种不同步状态。
-const controlsVisible = ref(true)
+// 控制层是否可见：**直接读 ArtPlayer 播放器节点上的 `.art-control-show` 类**，
+// 用 MutationObserver 同步到这个 ref，而不是自己维护一份并行状态。
+//
+// 原因：以前用「control 事件 + 点画面时手动置 true」两路驱动，一旦两路不同步就会出现
+// 「顶部关闭/更多按钮亮着、底部控制栏却是隐藏的」：我们的 ref 说可见，但播放器节点上
+// 并没有 art-control-show，底部自然不显示。改为以 DOM 上的类为唯一事实来源后，
+// 顶部按钮、章节标题、面板与底部控制栏必然同进同退，结构上就不可能再分叉。
+const controlsShown = ref(true)
+let controlClassObserver: MutationObserver | null = null
+
+/** 监听播放器节点的 class，控制层显隐变化时同步到 controlsShown。 */
+function watchControlClass(host: HTMLElement) {
+  controlClassObserver?.disconnect()
+  const sync = () => {
+    controlsShown.value = host.classList.contains('art-control-show')
+  }
+  controlClassObserver = new MutationObserver(sync)
+  controlClassObserver.observe(host, { attributes: true, attributeFilter: ['class'] })
+  sync()
+}
+
+function unwatchControlClass() {
+  controlClassObserver?.disconnect()
+  controlClassObserver = null
+}
 // m3u8 转码下载：弹窗可见性 + 后台任务状态。
 // 弹窗「关闭」只隐藏 downloadConverting，轮询/下载在后台继续（taskId 仍在）。
-// 「取消」才真正中止任务。原生全屏时遮罩随兄弟节点被浏览器隐藏、退出后恢复。
+// 「取消」才真正中止任务。原生全屏时遮罩随兄弟节点被浏览器隐藏，退出后恢复。
 const downloadConverting = ref(false)
 const downloadPercent = ref(0)
 // pending/running/done/failed/cancelled —— 用于文案与是否继续轮询
-const downloadPhase = ref<'pending' | 'running' | 'done' | 'failed' | 'cancelled'>('pending')
+const downloadPhase = ref<DownloadPhase>('pending')
 let downloadTaskId = ''
 let downloadPollTimer: number | null = null
+/** 当前轮询/任务归属的视频地址：props.url 会随切集变化，任务必须绑定到原地址 */
+let downloadTaskUrl = ''
 const downloadStatusText = computed(() => {
   switch (downloadPhase.value) {
     case 'done':
@@ -225,26 +255,34 @@ function stopDownloadPolling() {
   }
 }
 
-/** 彻底清理一次下载会话状态（切集/组件销毁/任务结束时用）。 */
+/** 清理「组件内的任务镜像」——只停止轮询，不删登记表里的会话（后台任务要继续）。 */
 function resetDownloadSession() {
   stopDownloadPolling()
   downloadTaskId = ''
+  downloadTaskUrl = ''
   downloadPercent.value = 0
   downloadPhase.value = 'pending'
 }
 
-/**
- * 是否存在当前视频「后台进行中」的下载任务（点了「继续下载」关闭弹窗后的状态）。
- * 条件：有 taskId 且轮询仍在运行，且阶段为 pending/running（未终结）。
- * done 会在 saveConvertedVideo 里 stop 轮询并 reset；failed/cancelled 也会 stop 轮询，
- * 因此这些终结态不会被误判为后台活跃，再次点击下载会正常开启新任务。
- */
-function hasActiveBackgroundTask(): boolean {
-  return isBackgroundTaskActive(
-    downloadTaskId,
-    downloadPollTimer !== null,
-    downloadPhase.value,
-  )
+/** 把登记表里的会话同步到组件状态（恢复弹窗/轮询时用）。 */
+function applySession(session: DownloadSession) {
+  downloadTaskId = session.taskId
+  downloadTaskUrl = props.url
+  pendingDownloadFileName = session.fileName
+  downloadPercent.value = session.percent
+  downloadPhase.value = session.phase
+}
+
+/** 把组件状态写回登记表，保证组件销毁后仍能找回任务。 */
+function syncSession(patch: Partial<DownloadSession> = {}) {
+  if (!downloadTaskUrl || !downloadTaskId) return
+  rememberDownloadSession(downloadTaskUrl, {
+    taskId: downloadTaskId,
+    fileName: pendingDownloadFileName,
+    phase: downloadPhase.value,
+    percent: downloadPercent.value,
+    ...patch,
+  })
 }
 
 // 更多面板 / 选集面板与播放选项（两者互斥，同时最多显示一个）
@@ -342,14 +380,24 @@ async function downloadCurrentVideo() {
   // m3u8 无法直接下载成可播放文件：交给后端用 ffmpeg 合并转成 mp4。
   // 采用任务制：启动后轮询真实进度，转完自动下载；转码期间不暂停播放。
   if (isM3u8) {
-    // 若当前视频已有后台进行中的任务（此前点了「继续下载」关闭弹窗），
-    // 再次点击下载只重新弹出原进度弹窗，不新建任务，避免重复转码/任务并存。
-    if (hasActiveBackgroundTask()) {
+    // 先看登记表：这个视频是否已有任务（可能在后台跑、也可能已转完只是没保存成功）。
+    // 关键点：不能只看「轮询是否还在」——组件重建（切集/全屏退出）会重建轮询，
+    // 但后端任务还在；以前就是因为丢了 taskId 而重新起了一次转码。
+    const session = getDownloadSession(props.url)
+    if (session && shouldResumeSession(session)) {
+      applySession(session)
       downloadConverting.value = true
-      // 立即同步一次进度，弹窗弹出即显示真实进度（轮询本身也在继续）
-      void pollDownloadProgress()
+      if (session.phase === 'done') {
+        // 已转完：直接保存结果，绝不重新转码
+        await saveConvertedVideo(session.taskId, session.fileName)
+        return
+      }
+      // 仍在进行：立即拉一次进度并恢复轮询（弹窗弹出即显示真实进度）
+      await pollDownloadProgress()
+      startPolling()
       return
     }
+    if (session) forgetDownloadSession(props.url)
     await startM3u8Download(fileNameBase, fileName)
     return
   }
@@ -383,6 +431,8 @@ async function startM3u8Download(fileNameBase: string, fileName: string) {
   downloadPercent.value = 0
   downloadPhase.value = 'pending'
   downloadConverting.value = true
+  pendingDownloadFileName = fileName
+  downloadTaskUrl = props.url
 
   try {
     const response = await fetch('/reader3/convertVideoToMp4', {
@@ -399,14 +449,15 @@ async function startM3u8Download(fileNameBase: string, fileName: string) {
     if (!taskId) throw new Error('未获取到有效的下载任务')
     downloadTaskId = taskId
     downloadPhase.value = 'running'
-    // 保存最终文件名供下载结果使用
-    pendingDownloadFileName = fileName
+    // 登记到模块级会话表：组件被销毁（切集/重建播放器）后仍能找回任务
+    syncSession({ phase: 'running', percent: 0, saved: false })
     // 立即拉取一次，随后定时轮询
     await pollDownloadProgress()
-    downloadPollTimer = window.setInterval(pollDownloadProgress, 1000)
+    startPolling()
   } catch (error) {
     const msg = error instanceof Error ? error.message : '未知错误'
     downloadPhase.value = 'failed'
+    syncSession({ phase: 'failed' })
     if (art) art.notice.show = msg.startsWith('转换失败') ? msg : `转换失败：${msg}`
     // 失败弹窗短暂展示后自动隐藏
     window.setTimeout(() => {
@@ -418,7 +469,16 @@ async function startM3u8Download(fileNameBase: string, fileName: string) {
 /** 结果文件的最终名（含扩展名），启动任务时保存。 */
 let pendingDownloadFileName = 'video.mp4'
 
-/** 轮询一次任务进度；done 时下载结果，failed/cancelled 时提示并停止。 */
+/** 启动/重启进度轮询（幂等，重复调用不会叠加定时器）。 */
+function startPolling() {
+  if (!downloadTaskId) return
+  if (downloadPollTimer !== null) return
+  downloadPollTimer = window.setInterval(() => {
+    void pollDownloadProgress()
+  }, 1000)
+}
+
+/** 轮询一次任务进度；done 时保存结果，failed/cancelled 时提示并停止。 */
 async function pollDownloadProgress() {
   const taskId = downloadTaskId
   if (!taskId) return
@@ -429,19 +489,28 @@ async function pollDownloadProgress() {
     )
     const wrapper = await response.json().catch(() => null)
     if (!response.ok || !wrapper?.isSuccess) {
-      // 任务过期/丢失：停止，避免无限轮询
-      throw new Error(wrapper?.errorMsg || `HTTP ${response.status}`)
+      // 任务过期/丢失（例如后端重启）：丢弃会话，避免无限轮询一个不存在的任务。
+      // 用户下次点下载会重新建任务，而不是卡在「永远 0%」。
+      stopDownloadPolling()
+      forgetDownloadSession(downloadTaskUrl)
+      downloadPhase.value = 'failed'
+      if (downloadConverting.value && art) art.notice.show = '下载任务已失效，请重新下载'
+      window.setTimeout(() => {
+        if (downloadPhase.value === 'failed') downloadConverting.value = false
+      }, 2500)
+      return
     }
     const p = wrapper.data || {}
-    const status = (p.status || 'pending') as 'pending' | 'running' | 'done' | 'failed' | 'cancelled'
+    const status = (p.status || 'pending') as DownloadPhase
     if (typeof p.percent === 'number') {
       downloadPercent.value = Math.max(0, Math.min(100, p.percent))
     }
     downloadPhase.value = status
+    syncSession({ phase: status, percent: downloadPercent.value })
 
     if (status === 'done') {
       stopDownloadPolling()
-      await saveConvertedVideo(taskId)
+      await saveConvertedVideo(taskId, pendingDownloadFileName)
       return
     }
     if (status === 'failed') {
@@ -463,30 +532,45 @@ async function pollDownloadProgress() {
   }
 }
 
-/** 从后端拉取转好的 mp4 并触发浏览器下载。 */
-async function saveConvertedVideo(taskId: string) {
+/** 结果下载地址：带任务 id 与查询参数形式的凭证，供浏览器直接导航下载。 */
+function buildResultUrl(taskId: string): string {
+  const { accessToken, secureKey } = buildAuthHeaderValues(localStorage)
+  const params = new URLSearchParams({ task_id: taskId })
+  if (accessToken) params.set('accessToken', accessToken)
+  if (secureKey) params.set('secureKey', secureKey)
+  return `/reader3/convertVideoResult?${params.toString()}`
+}
+
+/**
+ * 保存转好的 mp4。
+ *
+ * 以前是 fetch 整个文件成 Blob 再 a[download]：几百 MB 的视频要整份读进 JS 堆，
+ * 手机上极易内存吃紧、下载被浏览器拦掉（而且拦掉时用户完全无感，于是又点一次
+ * 「下载」→ 重新转码，看起来就像「从头开始」）。
+ * 现在改成让浏览器直接导航到结果地址：由浏览器流式落盘，边下边写，
+ * 内存占用恒定，也天然支持后端返回的 Range 断点续传。
+ */
+async function saveConvertedVideo(taskId: string, fileName: string) {
   try {
-    const response = await fetch(
-      `/reader3/convertVideoResult?task_id=${encodeURIComponent(taskId)}`,
-      { headers: authHeaders() },
-    )
-    if (!response.ok) throw new Error(`HTTP ${response.status}`)
-    const blob = await response.blob()
-    const objectUrl = URL.createObjectURL(blob)
     const a = document.createElement('a')
-    a.href = objectUrl
-    a.download = pendingDownloadFileName
+    a.href = buildResultUrl(taskId)
+    a.download = fileName || pendingDownloadFileName
+    a.rel = 'noopener'
     document.body.appendChild(a)
     a.click()
     document.body.removeChild(a)
-    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000)
     if (art) art.notice.show = '已开始下载视频'
+    const session = getDownloadSession(downloadTaskUrl)
+    if (session) rememberDownloadSession(downloadTaskUrl, { taskId, saved: true })
   } catch (error) {
     const msg = error instanceof Error ? error.message : '未知错误'
     if (art) art.notice.show = `保存失败：${msg}`
   } finally {
+    // 只收起弹窗并停止轮询；**保留登记表里的 done 会话**，
+    // 这样用户过一会儿再点「下载」可以直接再存一次，不会重头转码。
+    stopDownloadPolling()
     downloadConverting.value = false
-    resetDownloadSession()
+    downloadTaskId = ''
   }
 }
 
@@ -498,6 +582,7 @@ function closeDownloadPopup() {
 /** 「取消」：真正中止后端任务、停止轮询、隐藏弹窗。 */
 async function cancelDownload() {
   const taskId = downloadTaskId
+  const taskUrl = downloadTaskUrl
   stopDownloadPolling()
   if (taskId) {
     try {
@@ -512,6 +597,8 @@ async function cancelDownload() {
   }
   downloadPhase.value = 'cancelled'
   downloadConverting.value = false
+  // 用户主动取消：登记表里的会话也要一并丢弃，否则下次点下载会被当成「已有任务」
+  if (taskUrl) forgetDownloadSession(taskUrl)
   resetDownloadSession()
   if (art) art.notice.show = '已取消视频下载'
 }
@@ -559,37 +646,19 @@ function closeAllPanels() {
 }
 
 /**
- * 点击视频以外的页面区域时，强制收起所有屏幕控制元素：
- * 面板、标题、关闭/更多按钮，以及 ArtPlayer 底部控制栏与进度条。
- * 做法：给 .art-video-player 加一个自定义 class，用更高特异性 CSS 覆盖控制栏显示
- * （不碰 ArtPlayer 内部的 art-control-show 状态，避免与之失步）。
+ * 点击视频以外的页面区域：收起打开着的面板即可。
+ *
+ * 这里**不再**自己造一套「强制隐藏」状态去压控制栏。以前的做法是给播放器加
+ * `rv-force-hide` 类、同时把组件里的 controlsVisible 置 false，于是出现了两套状态：
+ * 只要两者稍微错开，就会出现「顶部按钮还亮着、底部控制栏已经没了」。
+ * 现在控制层显隐完全交给 ArtPlayer（它自带 3 秒自动隐藏），我们只跟随它的状态，
+ * 面板这类我们自己的浮层单独关闭即可。
  */
-function forceHideControls() {
-  closeAllPanels()
-  controlsVisible.value = false
-  titleHidden.value = true
-  if (playerHost.value) playerHost.value.classList.add('rv-force-hide')
-}
-
-/** 点回播放器内部：移除强制隐藏，让顶部按钮与控制栏一起恢复显示。 */
-function clearForcedHide() {
-  if (playerHost.value) playerHost.value.classList.remove('rv-force-hide')
-  // 与 control 事件保持同一套状态：移除强制隐藏的同时恢复控制层显隐，
-  // 确保顶部按钮和底部控制栏同步出现，不出现「上显示、下隐藏」。
-  controlsVisible.value = true
-  titleHidden.value = false
-}
-
-/** document 级手势：点在播放器（含 Teleport 面板）之外则强制隐藏控制层。 */
 function onDocumentPointerDown(event: PointerEvent) {
   const container = artContainerRef.value
   const target = event.target as Node | null
   if (!container || !target) return
-  if (container.contains(target)) {
-    clearForcedHide()
-  } else {
-    forceHideControls()
-  }
+  if (!container.contains(target)) closeAllPanels()
 }
 
 function toggleMorePanel() {
@@ -658,7 +727,9 @@ async function initPlayer() {
     art = null
   }
   destroyHls()
-  // 切集/重建播放器：停止旧轮询并重置弹窗状态；不取消后端任务（后台继续下载）
+  unwatchControlClass()
+  // 切集/重建播放器：停止组件内的轮询与弹窗；**不取消后端任务、不清登记表**，
+  // 这样新一集初始化完还能把上一集遗留的任务找回来继续轮询（见 adoptBackgroundTask）。
   resetDownloadSession()
   downloadConverting.value = false
   videoRatio.value = null
@@ -666,8 +737,7 @@ async function initPlayer() {
   boxHeight.value = null
   morePanelVisible.value = false
   catalogPanelVisible.value = false
-  controlsVisible.value = true
-  titleHidden.value = false
+  controlsShown.value = true
   playerHost.value = null
 
   const isM3u8 = /\.m3u8(?:\?|$)/i.test(props.url)
@@ -772,6 +842,11 @@ async function initPlayer() {
 
   // 把播放器节点设为更多面板的挂载目标，使面板在全屏时也可见
   playerHost.value = art.template.$player
+  // 顶部关闭/更多按钮、章节标题统一跟随播放器节点上的 .art-control-show，
+  // 与底部控制栏共用同一个事实来源，结构上不可能出现「上显示、下隐藏」。
+  watchControlClass(playerHost.value)
+  // 若这个视频此前有后台下载任务（切集/重建播放器前启动的），静默接回来继续轮询
+  adoptBackgroundTask()
 
   // 双击画面切换全屏（含 iOS 原生全屏），两个平台行为一致
   art.on('dblclick', () => {
@@ -792,17 +867,9 @@ async function initPlayer() {
     fitToVideo()
   })
 
-  // 控制层显隐：顶部关闭/更多按钮、底部选集/全屏按钮、章节标题、更多/选集面板
-  // 全部由同一个 control 事件统一驱动——一起出现、一起隐藏，不再各用一套状态，
-  // 彻底避免「上面按钮显示、下面控制栏隐藏」这种不同步。
+  // 控制层被收起时顺手关闭我们自己的浮层（面板）。
+  // 显隐本身由 MutationObserver 跟随 DOM 上的 art-control-show，不在这里维护第二份状态。
   art.on('control', (state: boolean) => {
-    if (state) {
-      // 控制层被唤出（hover / 点击 / 暂停）：同步清除强制隐藏 class，
-      // 让底部控制栏与顶部按钮一起恢复，避免顶部已显示、底部仍被 CSS 压住。
-      if (playerHost.value) playerHost.value.classList.remove('rv-force-hide')
-    }
-    controlsVisible.value = state
-    titleHidden.value = !state
     if (!state) closeAllPanels()
   })
 
@@ -833,12 +900,32 @@ async function initPlayer() {
   })
 }
 
+/**
+ * 接管当前视频遗留的后台下载任务（静默，不弹窗）：
+ * 之前点过「继续下载」或切了集、组件被重建，后端 ffmpeg 其实还在跑，
+ * 轮询却断了。这里按地址从登记表取回 taskId，重新开始轮询，
+ * 转完后照旧自动保存——不会因为组件重建而让任务「消失」。
+ */
+function adoptBackgroundTask() {
+  const session = getDownloadSession(props.url)
+  if (!session) return
+  if (!isSessionActive(session)) {
+    // 已完成/失败/取消的历史会话不接管；done 的保留在登记表里供再次保存
+    return
+  }
+  downloadTaskId = session.taskId
+  downloadTaskUrl = props.url
+  pendingDownloadFileName = session.fileName
+  downloadPercent.value = session.percent
+  downloadPhase.value = session.phase
+  startPolling()
+}
+
 watch(
   () => props.url,
   (newUrl) => {
     if (!newUrl) return
     nextTick(() => {
-      titleHidden.value = false
       initPlayer()
     })
   },
@@ -847,7 +934,7 @@ watch(
 onMounted(() => {
   initPlayer()
   window.addEventListener('resize', onWindowResize)
-  // 点击视频外页面区域时收起所有屏幕控制元素
+  // 点击视频外页面区域时收起面板
   document.addEventListener('pointerdown', onDocumentPointerDown)
   const holder = artContainerRef.value?.parentElement?.parentElement
   if (holder && typeof ResizeObserver !== 'undefined') {
@@ -861,7 +948,9 @@ onMounted(() => {
 onBeforeUnmount(() => {
   initToken++ // 使未完成的异步初始化失效，避免卸载后仍创建播放器
   destroyHls()
-  // 组件销毁：停止轮询；后端任务按 TTL 自行完成/清理
+  unwatchControlClass()
+  // 组件销毁：只停轮询，保留了登记表里的任务——下次重建组件时 reclaim 回来，
+  // 后端任务也会按 TTL 自行完成/清理。
   stopDownloadPolling()
   window.removeEventListener('resize', onWindowResize)
   document.removeEventListener('pointerdown', onDocumentPointerDown)
@@ -1275,19 +1364,10 @@ onBeforeUnmount(() => {
   pointer-events: none;
 }
 
-/* 点击视频外页面区域后强制隐藏：底部控制栏（含进度条/时间/按钮）、迷你进度条、遮罩。
-   用自定义 class + 更高特异性覆盖，不动 ArtPlayer 内部 art-control-show 状态，
-   点回播放器内移除本 class 即可让 ArtPlayer 自行恢复，避免显隐失步。 */
-.reader-artplayer-container :deep(.art-video-player.rv-force-hide .art-bottom),
-.reader-artplayer-container :deep(.art-video-player.rv-force-hide .art-progress) {
-  opacity: 0 !important;
-  pointer-events: none !important;
-}
-.reader-artplayer-container :deep(.art-video-player.rv-force-hide .art-mask),
-.reader-artplayer-container :deep(.art-video-player.rv-force-hide .art-state) {
-  opacity: 0 !important;
-  pointer-events: none !important;
-}
+/* 说明：这里以前还有一套 .rv-force-hide 覆盖（点画面以外时强行压掉底部控制栏）。
+   它和组件里另一份 controlsVisible 状态是两套来源，一旦错开就会成为
+   「顶部按钮亮着、底部控制栏没了」的根源，现已整体移除：
+   控制层显隐只认 ArtPlayer 自己的 .art-control-show。 */
 
 @media (max-width: 768px) {
   .reader-video-title {
