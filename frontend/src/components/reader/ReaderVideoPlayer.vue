@@ -95,6 +95,7 @@
             <button :class="{ active: autoPlayToggle }" @click="toggleAutoPlay">自动连播</button>
             <button :class="{ active: loopToggle }" @click="toggleLoop">循环播放</button>
             <button :class="{ active: flipToggle }" @click="toggleFlip">水平翻转</button>
+            <button :class="{ active: autoRotateFullscreen }" @click="toggleAutoRotateFullscreen">旋转全屏</button>
             <button @click="togglePip">画中画</button>
           </div>
         </div>
@@ -121,6 +122,7 @@ import type Artplayer from 'artplayer'
 import type Hls from 'hls.js'
 import { buildAuthHeaderValues } from '../../utils/secureAccess'
 import { buildVideoFileName } from '../../utils/localBook'
+import { isLandscapeViewport, shouldAutoFullscreenOnRotate } from '../../utils/videoOrientation'
 import {
   getDownloadSession,
   rememberDownloadSession,
@@ -163,6 +165,44 @@ const emit = defineEmits<{
 const isIOS =
   /iPad|iPhone|iPod/.test(navigator.userAgent) ||
   (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+
+// 「旋转即全屏」只在触屏移动端启用。PC 上把窗口拉宽同样满足 width>height，
+// 若也当成旋转，就会在正常使用中莫名其妙全屏。
+const isTouchMobile =
+  isIOS ||
+  /Android|Mobile/i.test(navigator.userAgent) ||
+  (typeof window.matchMedia === 'function' &&
+    window.matchMedia('(pointer: coarse)').matches &&
+    navigator.maxTouchPoints > 0)
+
+// 旋转自动全屏偏好：默认开启，关闭后写 localStorage，下次进入沿用。
+const AUTO_ROTATE_FS_KEY = 'xread.reader.video.autoRotateFullscreen'
+function readAutoRotatePref(): boolean {
+  try {
+    const raw = localStorage.getItem(AUTO_ROTATE_FS_KEY)
+    return raw === null ? true : raw === '1'
+  } catch {
+    return true
+  }
+}
+const autoRotateFullscreen = ref(readAutoRotatePref())
+// 「旋转后自动进入、且由我们进入」的全屏（非系统原生全屏）。
+// 只对这种状态负责：竖屏回来自动退出；系统原生全屏由 iOS 自己管，不去干预。
+let rotateFullscreenActive = false
+let orientationCheckTimer: number | null = null
+let lastLandscape = readLandscapeNow()
+let rotateFullscreenGuardUntil = 0
+
+function readLandscapeNow(): boolean {
+  if (typeof window === 'undefined') return false
+  const so = window.screen?.orientation
+  return isLandscapeViewport({
+    orientationType: so?.type,
+    orientationAngle: so?.angle,
+    width: window.innerWidth,
+    height: window.innerHeight,
+  })
+}
 
 // artplayer / hls.js 体积较大且仅进入本播放器时才需要，动态加载并缓存，避免进首屏主包。
 type ArtplayerCtor = typeof import('artplayer').default
@@ -353,10 +393,14 @@ async function teardownPlayer() {
   destroyHls()
   if (prev) {
     try {
+      // 若当前处于网页全屏，先退出：setter 会把内联 style 还原并把节点从 fixed 状态解开，
+      // 否则销毁瞬间页面会短暂留下一块盖住视口的黑块。
+      if (prev.fullscreenWeb) prev.fullscreenWeb = false
       // reset() 摘掉 src 并 load()，让内核立即释放解码器；destroy(true) 再清空容器
       prev.destroy(true)
     } catch {}
   }
+  rotateFullscreenActive = false
   if (artContainerRef.value) artContainerRef.value.innerHTML = ''
 }
 
@@ -366,6 +410,9 @@ async function teardownPlayer() {
  */
 function fitToVideo() {
   if (!art || !art.video) return
+  // 网页全屏下播放器 fixed 铺满视口，容器的 clientWidth 已不代表可用宽度；
+  // 此时不要改内外层像素尺寸，退出全屏后由 resize 重新计算。
+  if (art.fullscreenWeb) return
   const vw = art.video.videoWidth || 0
   const vh = art.video.videoHeight || 0
   if (!vw || !vh) return
@@ -396,6 +443,9 @@ function fitToVideo() {
 
 function onWindowResize() {
   fitToVideo()
+  // 部分 WebView 不派发 orientationchange / screen.orientation.change，
+  // resize 是最后一道兜底，用去抖 + 方向比较保证不会重复触发。
+  scheduleOrientationCheck()
 }
 
 async function downloadCurrentVideo() {
@@ -637,6 +687,121 @@ async function cancelDownload() {
 }
 
 /**
+ * 旋转到横屏就自动全屏。
+ *
+ * 以前只有「点全屏按钮 / 双击」才进 iOS 原生全屏，用户得先旋转、再点一下全屏，
+ * 多一步且很容易点不到（控制层已经淡出）。这里补上旋转直通：
+ * - iOS：优先 webkitEnterFullscreen（系统播放器，能隐藏状态栏、跟随系统方向）；
+ * - 若被拒绝（旋转事件不算用户手势，部分 Safari/WebView 会静默失败）：
+ *   退回 ArtPlayer 的网页全屏（.art-fullscreen-web 是纯 CSS 的 fixed inset:0，
+ *   不需要手势；此时设备已横屏，铺满视口在观感上就是全屏）。
+ *
+ * 只对「正在看」的视频生效（播放中，或已有进度），刚进章节就旋转不会被打断。
+ */
+function scheduleOrientationCheck() {
+  if (!isTouchMobile) return
+  // iOS 的 innerWidth/innerHeight 在 orientationchange 之后还会滞后，
+  // 立刻读会拿到旧值，必须等布局稳定再判定。
+  if (orientationCheckTimer !== null) window.clearTimeout(orientationCheckTimer)
+  orientationCheckTimer = window.setTimeout(() => {
+    orientationCheckTimer = null
+    onOrientationSettled()
+  }, 160)
+}
+
+function onOrientationSettled() {
+  const landscape = readLandscapeNow()
+  if (landscape === lastLandscape) return
+  lastLandscape = landscape
+
+  if (!landscape) {
+    // 转回竖屏：只退出「我们自己进入的」网页全屏。系统原生全屏由 iOS 管，
+    // 主动调用 webkitExitFullscreen 会和用户的手势/系统转场打架。
+    if (rotateFullscreenActive) exitRotateFullscreen()
+    return
+  }
+  if (performance.now() < rotateFullscreenGuardUntil) return
+
+  const video = art?.video
+  if (!video) return
+  const ok = shouldAutoFullscreenOnRotate({
+    enabled: autoRotateFullscreen.value,
+    landscape: true,
+    isTouchMobile,
+    alreadyFullscreen:
+      !!art?.fullscreenWeb ||
+      !!art?.fullscreen ||
+      !!(video as HTMLVideoElement & { webkitDisplayingFullscreen?: boolean })
+        .webkitDisplayingFullscreen,
+    playing: !video.paused,
+    currentTime: video.currentTime || 0,
+  })
+  if (ok) enterAutoFullscreen()
+}
+
+type IOSVideo = HTMLVideoElement & {
+  webkitEnterFullscreen?: () => void
+  webkitDisplayingFullscreen?: boolean
+}
+
+function enterAutoFullscreen() {
+  const player = art
+  const video = player?.video as IOSVideo | null
+  if (!player || !video) return
+  if (video.webkitDisplayingFullscreen || player.fullscreenWeb || document.fullscreenElement) return
+
+  if (isIOS && typeof video.webkitEnterFullscreen === 'function') {
+    try {
+      video.webkitEnterFullscreen()
+    } catch {
+      enterRotateWebFullscreen()
+      return
+    }
+    // 旋转事件不算用户手势，部分 Safari / WebView 会静默拒绝 webkitEnterFullscreen。
+    // 两条证据判断是否真的进了原生全屏：webkitbeginfullscreen 事件（可靠），
+    // 以及 webkitDisplayingFullscreen 属性（个别 WKWebView 不实现）。都没有就退回网页全屏。
+    let enteredNative = false
+    const onBeginFullscreen = () => {
+      enteredNative = true
+    }
+    video.addEventListener('webkitbeginfullscreen', onBeginFullscreen, { once: true })
+    window.setTimeout(() => {
+      video.removeEventListener('webkitbeginfullscreen', onBeginFullscreen)
+      if (enteredNative || video.webkitDisplayingFullscreen) return
+      if (!readLandscapeNow()) return
+      enterRotateWebFullscreen()
+    }, 800)
+    return
+  }
+  enterRotateWebFullscreen()
+}
+
+/** ArtPlayer 网页全屏：给播放器加 .art-fullscreen-web（position:fixed; inset:0），不依赖手势 */
+function enterRotateWebFullscreen() {
+  if (!art || art.fullscreenWeb) return
+  rotateFullscreenActive = true
+  art.fullscreenWeb = true
+}
+
+function exitRotateFullscreen() {
+  rotateFullscreenActive = false
+  // 退出后 800ms 内不再自动进入，避免「退出全屏 → 视口抖动 → 又被全屏」来回跳
+  rotateFullscreenGuardUntil = performance.now() + 800
+  if (art?.fullscreenWeb) art.fullscreenWeb = false
+  fitToVideo()
+}
+
+function toggleAutoRotateFullscreen() {
+  autoRotateFullscreen.value = !autoRotateFullscreen.value
+  try {
+    localStorage.setItem(AUTO_ROTATE_FS_KEY, autoRotateFullscreen.value ? '1' : '0')
+  } catch {
+    // 隐私模式下 localStorage 可能不可写，仅本次会话生效
+  }
+  if (!autoRotateFullscreen.value && rotateFullscreenActive) exitRotateFullscreen()
+}
+
+/**
  * 全屏切换：
  * - iOS：改用系统原生视频全屏（video.webkitEnterFullscreen）。这样状态栏会自动隐藏，
  *   且视频会按自身方向自动横竖屏，彻底解决"状态栏还在 / 不支持自旋"的问题。
@@ -645,6 +810,11 @@ async function cancelDownload() {
  */
 function toggleFullscreen() {
   if (!art) return
+  // 旋转自动进入的网页全屏：点全屏按钮视为「退出」
+  if (art.fullscreenWeb) {
+    exitRotateFullscreen()
+    return
+  }
   const video = art.video as (HTMLVideoElement & {
     webkitEnterFullscreen?: () => void
     webkitExitFullscreen?: () => void
@@ -654,6 +824,8 @@ function toggleFullscreen() {
     try {
       if (video.webkitDisplayingFullscreen) {
         video.webkitExitFullscreen?.()
+        // 退出后短时间内不再被旋转逻辑自动拉回全屏
+        rotateFullscreenGuardUntil = performance.now() + 800
       } else {
         video.webkitEnterFullscreen()
       }
@@ -906,6 +1078,18 @@ async function initPlayer() {
     if (state) closeAllPanels()
   })
 
+  // 网页全屏（旋转自动全屏的兜底路径）：进入时收起面板并亮出控制层，
+  // 让用户马上看得到「全屏/退出」按钮；退出时清掉内部标记。
+  art.on('fullscreenWeb', (state: boolean) => {
+    if (state) {
+      closeAllPanels()
+      clearAutoHideTimer()
+      if (art) art.controls.show = true
+    } else {
+      rotateFullscreenActive = false
+    }
+  })
+
   // 元数据就绪后按真实分辨率自适应，消除黑边
   art.on('video:loadedmetadata', () => {
     fitToVideo()
@@ -1001,6 +1185,12 @@ watch(
 onMounted(() => {
   initPlayer()
   window.addEventListener('resize', onWindowResize)
+  if (isTouchMobile) {
+    window.addEventListener('orientationchange', scheduleOrientationCheck)
+    if (typeof screen !== 'undefined') {
+      screen.orientation?.addEventListener?.('change', scheduleOrientationCheck)
+    }
+  }
   // 点击视频外页面区域时收起面板
   document.addEventListener('pointerdown', onDocumentPointerDown)
   const holder = artContainerRef.value?.parentElement?.parentElement
@@ -1015,6 +1205,15 @@ onMounted(() => {
 onBeforeUnmount(() => {
   initToken++ // 使未完成的异步初始化失效，避免卸载后仍创建播放器
   clearAutoHideTimer()
+  if (orientationCheckTimer !== null) {
+    window.clearTimeout(orientationCheckTimer)
+    orientationCheckTimer = null
+  }
+  window.removeEventListener('orientationchange', scheduleOrientationCheck)
+  if (typeof screen !== 'undefined') {
+    screen.orientation?.removeEventListener?.('change', scheduleOrientationCheck)
+  }
+  rotateFullscreenActive = false
   // 组件销毁：只停轮询，保留了登记表里的任务——下次重建组件时 reclaim 回来，
   // 后端任务也会按 TTL 自行完成/清理。
   stopDownloadPolling()

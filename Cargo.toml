@@ -1,6 +1,6 @@
 [package]
 name = "xread"
-version = "1.0.48+22"
+version = "1.0.48+23"
 edition = "2021"
 
 [dependencies]
