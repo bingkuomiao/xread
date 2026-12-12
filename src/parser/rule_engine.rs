@@ -299,6 +299,13 @@ impl RuleEngine {
 
                 let content_rule = self.process_inline_js(&content_rule, &content_body, base_url);
 
+                // 支持把 ##正则##替换## 内联在 content 规则里（Legado 常见写法，例如
+                // "id.awp1@data-src##^##▶ 播放直链：\n##"）。此前只有 search/toc/bookInfo
+                // 路径调用了 split_legado_regex，content 路径漏掉，导致选择器连同 ## 后缀
+                // 一起被当作属性名，data-src 取不到、正文为空，影视源无法播放。
+                // 这里先拆分：用纯规则解析，再按 Legado 顺序应用内联正则。
+                let (content_rule, inline_regex) = split_legado_regex(&content_rule);
+
                 let mode = self.detect_mode(&content_rule, &content_body);
                 let mut content = match mode {
                     ParseMode::JsonPath => {
@@ -326,6 +333,11 @@ impl RuleEngine {
                     }
                 };
 
+                // 先应用内联在 content 规则里的 ##正则##替换##，再应用 replace_regex 字段，
+                // 与 Legado 的替换顺序保持一致。
+                if let Some(ref regex_part) = inline_regex {
+                    content = apply_legado_regex(&content, regex_part);
+                }
                 if let Some(replace) = rule.replace_regex.as_deref() {
                     content = apply_legado_regex(&content, replace);
                 }
@@ -2370,7 +2382,7 @@ fn is_truthy(value: String) -> bool {
 mod tests {
     use super::*;
     use crate::model::book_source::BookSource;
-    use crate::model::rule::{BookInfoRule, SearchRule, TocRule};
+    use crate::model::rule::{BookInfoRule, ContentRule, SearchRule, TocRule};
 
     #[test]
     fn test_detect_mode() {
@@ -2582,5 +2594,45 @@ mod tests {
         );
         assert_eq!(book.name, "Book-Alias");
         assert_eq!(book.author, "Tester");
+    }
+
+    /// 回归：影视源 content 规则里把正则替换内联写在规则内（data-src##^##前缀##）时，
+    /// 必须能取出 data-src 直链并应用替换；同时兼容把正则放 replace_regex 字段的旧写法。
+    #[test]
+    fn test_content_rule_inline_regex() {
+        let engine = RuleEngine::new().unwrap();
+        let body = r#"<div id="awp1" class="w4-player" data-src="https://play.modujx11.com/20260516/barhqggv/index.m3u8" data-poster="//i1.a123tv.com/u/3j/n2w6.jpg" data-title="执法交叉点"></div>"#;
+
+        // 书源原样规则：正则替换写在 content 规则内部
+        let source_inline = BookSource {
+            rule_content: Some(ContentRule {
+                content: Some(r"id.awp1@data-src##^##▶ 播放直链：\n##".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let inline = engine.content(&source_inline, body, "https://a123tv.com/v/x.html");
+        println!("INLINE_RESULT=[{}]", inline);
+        assert!(
+            inline.contains("https://play.modujx11.com/20260516/barhqggv/index.m3u8"),
+            "内联 ##正则##替换## 的 content 规则应能取出 m3u8 直链，实际输出为空或不含直链"
+        );
+        assert!(inline.contains("播放直链"), "内联正则的前缀替换应生效");
+
+        // 对照：纯属性规则，正则放 replace_regex 字段（旧写法仍须兼容）
+        let source_field = BookSource {
+            rule_content: Some(ContentRule {
+                content: Some("id.awp1@data-src".to_string()),
+                replace_regex: Some(r"##^##▶ 播放直链：\n##".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let field = engine.content(&source_field, body, "https://a123tv.com/v/x.html");
+        println!("FIELD_RESULT=[{}]", field);
+        assert!(
+            field.contains("https://play.modujx11.com/20260516/barhqggv/index.m3u8"),
+            "replace_regex 字段写法应继续兼容"
+        );
     }
 }
