@@ -283,14 +283,24 @@ fn build_ffmpeg_command(req: &ConvertVideoRequest, input: &str, out_path: &Path)
         .arg("-progress")
         .arg("pipe:1")
         .arg("-nostats");
-    if let Some(referer) = req.referer.as_deref().filter(|s| !s.trim().is_empty()) {
-        cmd.arg("-headers")
-            .arg(format!("Referer: {}\r\n", referer));
+    // 只有远程输入才需要 Referer/UA：这两个是 http 协议的选项，
+    // 对「预取后生成的本地 playlist」会直接报 "Option not found" 导致 ffmpeg 失败。
+    let is_remote = input.starts_with("http://") || input.starts_with("https://");
+    if is_remote {
+        if let Some(referer) = req.referer.as_deref().filter(|s| !s.trim().is_empty()) {
+            cmd.arg("-headers")
+                .arg(format!("Referer: {}\r\n", referer));
+        }
+        if let Some(ua) = req.user_agent.as_deref().filter(|s| !s.trim().is_empty()) {
+            cmd.arg("-user_agent").arg(ua);
+        }
     }
-    if let Some(ua) = req.user_agent.as_deref().filter(|s| !s.trim().is_empty()) {
-        cmd.arg("-user_agent").arg(ua);
-    }
-    cmd.args(HLS_FETCH_ARGS)
+    // 显式放开协议白名单：
+    // - 预取成功后分片是本地文件，但 AES-128 的 key 可能仍在远端，需要 http/https；
+    // - ffmpeg 打开**本地** playlist 时默认只允许 file,crypto,data，会以
+    //   "Error when loading first segment" 失败（实测），必须显式带上。
+    cmd.args(["-protocol_whitelist", "file,crypto,data,http,https,tcp,tls"])
+        .args(HLS_FETCH_ARGS)
         .arg("-i")
         .arg(input)
         .arg("-c")
@@ -538,6 +548,20 @@ async fn prefetch_stage(
     }
 }
 
+/// 删掉预取产生的分片/key/本地 playlist，只留最终的 out.mp4。
+async fn cleanup_segment_files(dir: &Path) {
+    let mut entries = match tokio::fs::read_dir(dir).await {
+        Ok(rd) => rd,
+        Err(_) => return,
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("seg_") || name.starts_with("key_") || name == "index.m3u8" {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
+}
+
 /// 启动转换任务：立即返回 taskId，后台跑 ffmpeg。
 pub async fn convert_video_to_mp4(
     State(state): State<AppState>,
@@ -626,6 +650,7 @@ pub async fn convert_video_to_mp4(
             }
 
             // ② 重封装阶段：ffmpeg -c copy（本地分片或远程流），占 70-99
+            let local_input = !input.starts_with("http://") && !input.starts_with("https://");
             let cmd = build_ffmpeg_command(&req_owned, &input, &out_path);
             run_convert_task(
                 tid_task.clone(),
@@ -638,6 +663,12 @@ pub async fn convert_video_to_mp4(
                 permit,
             )
             .await;
+
+            // 重封装完毕：分片已经没用了，立刻删掉回收磁盘
+            // （一部 45 分钟 1080p 剧集的分片可以有 1GB 以上，留着等 TTL 清理太浪费）
+            if local_input {
+                cleanup_segment_files(&work_dir_for_task).await;
+            }
         };
 
         // 整体超时兜底：防止 ffmpeg 卡死导致任务永不结束
