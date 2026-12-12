@@ -45,7 +45,7 @@
 | `bookSourceUrl` | String | `""` | 主键和基础地址。用于相对 URL 补全、Cookie 域、缓存 key、书源变量命名。必填。 |
 | `bookSourceName` | String | `""` | 显示名。必填。 |
 | `bookSourceGroup` | String? | `null` | 分组。项目用 `[,;，；]` 拆分。 |
-| `bookSourceType` | Int | `0` | `0` 文本，`1` 音频，`2` 图片，`3` 文件。 |
+| `bookSourceType` | Int | `0` | `0` 文本，`1` 音频，`2` 图片，`3` 文件。**注意（Rust 实现）**：后端 `book_source_type` 仅持久化，不参与解析、也不决定是否在阅读器内播放（播放由正文内容是否含 m3u8/mp4 等媒体地址判定，见 16 节）；但前端兼容性检测按 Legado 约定识别 `2`=漫画、`4`=影视，因此影视/视频源应填 `4`，漫画源填 `2`。 |
 | `bookUrlPattern` | String? | `null` | 详情页 URL 正则。搜索响应 URL 命中时直接按详情页解析；URL 入库匹配也使用它。`NONE` 表示不参与 URL 匹配。 |
 | `customOrder` | Int | `0` | 排序编号。 |
 | `enabled` | Boolean | `true` | 是否启用搜索。 |
@@ -728,6 +728,14 @@ elementsType = "&&"
 
 默认模式下，按 `@` 分层，每层对上一层所有元素执行 `ElementsSingle.getElementsSingle()`。
 
+> **Rust 实现差异（重要）**：`select_list`（用于 `chapterList`、`bookList` 等"列表选择"场景）与上面的 Kotlin 语义**不同**。它只取 `@` 前**第一段**选择器，其余 `@` 段全部丢弃（`src/parser/html.rs` 的 `select_list`）。也就是说，列表规则 `class.w4-episode-list@tag.a` 在 Rust 实现中**只等价于** `class.w4-episode-list`，不会下钻到 `a`。
+>
+> 这在真实站点上会造成"目录退化 1 章"：若 `w4-episode-list` 是**外层容器**（真正的 `<a>` 在其内部的 `<div>` 里），列表只会命中那 1 个容器元素，随后 `chapterName="@title"` / `chapterUrl="@href"` 在容器上取不到属性，章节名为空、地址为空，目录只剩 1 条且不可用。实测（A123TV 多集详情页）确认：原规则命中 1 个 `div`，其 `title`/`href` 均为 `None`。
+>
+> **正确写法**：列表/章节容器一律改写为**纯 CSS 后代选择器**（`@` 前只有一段、用空格表达层级），如 `.w4-episode-list a`。字段级取值（`chapterName`、`chapterUrl`、`coverUrl` 等，见 8.5 与 `select_text_from_element`）**支持**完整的 `@` 链式下钻，不受此限制。
+
+> **Rust 实现陷阱：`class.` 前缀 + 空格会被误拼成复合 class**。`legado_to_css` 对以 `class.` 开头的选择器会把空格分隔的多个 token 拼成"同一个元素上的多个 class"：`class.w4-episode-list a` → `.w4-episode-list.a`（命中 0 个）。因此带空格的层级选择器**必须写成纯 CSS**（点开头，如 `.w4-episode-list a`），不能写成 `class.xxx yyy`。同理 `tag.div ul li` 这类字母开头的标准 CSS 会原样返回、正常生效。
+
 CSS 模式下，直接对当前元素执行 `select(rule)`。
 
 组合符 `&&`、`||`、`%%` 的合并规则同 `getStringList`。
@@ -1162,7 +1170,7 @@ else:
 
 | 字段 | 行为 |
 | --- | --- |
-| `chapterList` | `getElements(listRule)`。 |
+| `chapterList` | `getElements(listRule)`。**Rust 实现注意**：列表选择只取 `@` 前第一段，容器型选择器须写成纯 CSS 后代选择器（如 `.w4-episode-list a`），详见 8.3 的差异说明。 |
 | `nextTocUrl` | `getStringList(nextTocUrl, isUrl=true)`，过滤等于当前 redirectUrl 的 URL。 |
 | `chapterName` | `getString(nameRule)`。非空才加入列表。 |
 | `chapterUrl` | `getString(urlRule)`，不立即补绝对 URL；章节对象后续通过 `getAbsoluteURL()` 使用 `baseUrl` 补。 |
@@ -1231,6 +1239,11 @@ getContentAwait(source, book, chapter, nextChapterUrl=null, needSave=true):
 | `content` | `getString(contentRule.content, unescape=false)`。 |
 | 内容格式化 | 经过 `HtmlFormatter.formatKeepImg(content, redirectUrl)`，保留图片并补 URL。若含 `&`，再 HTML-unescape。 |
 | `nextContentUrl` | `getStringList(nextContentUrl, isUrl=true)`。 |
+
+**Rust 实现补充（影视/视频源）**：
+
+- `content` 规则**支持**内联 `##正则##替换##` 写法：`content()` 会先用 `split_legado_regex` 拆出纯选择器，再依次应用内联替换和 `replaceRegex` 字段（`src/parser/rule_engine.rs`，回归测试 `test_content_rule_inline_regex`）。因此 `id.awp1@data-src##^##▶ 播放直链：\n##` 与"`content=id.awp1@data-src` + `replaceRegex=##^##▶ 播放直链：\n##`"两种写法等价且都生效。推荐用后者（字段分离，语义更清晰、与搜索/目录/详情路径一致）。
+- **是否在阅读器内播放不由 `bookSourceType` 决定**：正文解析后，前端 `parseMediaContent` 按正文中最后一个 URL 的后缀/mime（`.m3u8`/`.mp4`/`.flv` 等）判定音视频，命中则走播放器（m3u8 用 hls.js）。所以影视源的 `content` 只要能取出 m3u8/mp4 直链即可在阅读器内播放；`bookSourceType` 只用于前端分类与兼容性检测（影视填 `4`）。
 
 `webJs` 和 `sourceRegex` 只有在章节 URL 参数启用 `{"webView":true}` 时参与 WebView 请求。
 
@@ -1413,6 +1426,10 @@ $.data.name -> 书名
 
 ## 20. 已知兼容陷阱
 
+- **列表选择只取 `@` 前第一段（Rust 实现）**：`chapterList` / `bookList` 等列表规则中，`@` 之后的下钻段会被丢弃。`class.w4-episode-list@tag.a` 实际只等价于 `class.w4-episode-list`。若容器是外层 `div`、`<a>` 在内层，会导致"目录退化 1 章、章节名为空"。改写为纯 CSS 后代选择器 `.w4-episode-list a`。字段级取值（`chapterName`/`chapterUrl`/`coverUrl`）不受影响，仍支持 `@` 链。
+- **`class.` 前缀 + 空格 = 复合 class 陷阱**：`class.xxx yyy` 会被拼成 `.xxx.yyy`（同一元素多 class，命中 0 个）。带层级的请写纯 CSS `.xxx yyy`。
+- **`bookSourceType` 不决定播放**：后端仅存值；是否在阅读器内播放由正文中 m3u8/mp4 等媒体地址判定。前端兼容性检测按 `2`=漫画、`4`=影视识别，影视源应填 `4`。
+- **`content` 支持内联正则，也支持 `replaceRegex` 字段**：两种写法等价，推荐字段分离。
 - `@js:` 会吞掉后续整段规则；链式规则必须用 `<js>...</js>`。
 - `$0` 不会替换成正则完整匹配，而是保留字面量。
 - `canReName` 只判断非空，不解析真假。
