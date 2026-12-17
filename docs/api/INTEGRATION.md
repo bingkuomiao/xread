@@ -5,7 +5,7 @@
 > 各分类文档仍然保留，用于按主题细查；本文以「能直接用」为目标，含鉴权、通用约定、
 > 全接口速查、关键接口详解、变更历史与易错点。
 >
-> 最后更新：v1.0.48.221（2026-11-30）
+> 最后更新：v1.0.48.237 / 后端 1.0.48+25（2026-12-12）
 
 ---
 
@@ -166,14 +166,17 @@ Authorization: Bearer <token>
 
 | 路径 | 方法 | 说明 |
 |------|------|------|
-| `/reader3/getBookshelf` | GET | 书架列表 |
+| `/reader3/getBookshelf` | GET | 书架（`{revision, updatedAt, books}`，带 ETag / `X-Bookshelf-Revision`） |
 | `/reader3/getShelfBook` | GET | 单本书 |
-| `/reader3/saveBook` | POST | 保存/新增书 |
-| `/reader3/saveBooks` | POST | 批量保存（**用于顺序/置顶持久化**） |
-| `/reader3/deleteBook` | POST | 删书 |
-| `/reader3/deleteBooks` | POST | 批量删书 |
-| `/reader3/setBookSource` | POST | 换源（改写 `book_url`/`origin`，**本地书禁用**） |
-| `/reader3/saveBookProgress` | POST | 保存阅读进度 |
+| `/reader3/saveBook` | POST | 保存/新增书（字段级合并，不覆盖较新进度；递增 revision） |
+| `/reader3/saveBooks` | POST | 全量覆盖写（**必须带 `If-Match`**，否则 400） |
+| `/reader3/bookshelf/books/batch` | POST | **v237 新增**：原子批量写书架，`mode: upsert \| merge \| replace`，条件写 |
+| `/reader3/bookshelf/order` | POST | **v237 新增**：原子调整书架顺序（条件写） |
+| `/reader3/deleteBook` | POST | 删书（递增 revision） |
+| `/reader3/deleteBooks` | POST | 批量删书（递增 revision） |
+| `/reader3/setBookSource` | POST | 换源（锁内原位替换，无中间态；**本地书禁用**） |
+| `/reader3/saveBookProgress` | POST | 保存阅读进度（字段级 LWW，不改 revision，详见 4.4 / 4.5） |
+| `/reader3/bookshelf/progress/batch` | POST | **v237 新增**：批量进度写入（每项独立 LWW） |
 | `/reader3/getBookmarks` | GET | 书签列表 |
 | `/reader3/saveBookmark` / `saveBookmarks` | POST | 保存书签 |
 | `/reader3/deleteBookmark(s)` | POST | 删除书签 |
@@ -182,7 +185,10 @@ Authorization: Bearer <token>
 | `/reader3/deleteBookGroup` | POST | 删除分组 |
 | `/reader3/addBookGroupMulti` / `removeBookGroupMulti` | POST | 批量加入/移出分组 |
 
-> 置顶逻辑：前端把书移到数组首位后调用 `saveBooks(next)` 全量写回；后端不提供单一「置顶」接口。
+> 置顶/排序：v237 起优先用 `POST /reader3/bookshelf/order` 传 `{ bookUrls, expectedRevision }`（只改顺序，不重写整表）；
+> 旧方式 `saveBooks(next)` 仍可用，但必须带 `If-Match: "bookshelf-rev-N"`，且会把整表按传入内容覆盖。
+> 加书/批量导入优先用 `POST /reader3/bookshelf/books/batch`，一次原子提交，不要再「并行 saveBook + 全量 saveBooks」。
+> 多端并发语义、409 冲突处理与进度 LWW 规则见 **4.5 节 多端同步**。
 
 ### 3.6 封面 / 本地资源（cover.md）
 
@@ -312,18 +318,174 @@ GET /reader3/cover?path=<来源>&accessToken=<token>&secureKey=<key>
 
 前端缓存任务状态为模块级单例，关闭面板后任务仍在后台运行，进度事件继续。
 
-### 4.4 阅读进度
+### 4.4 阅读进度（v237 起为字段级 LWW）
 
 ```
-读取：POST /reader3/getShelfBook  { url }  → data.durChapterIndex / durChapterTitle / durChapterTime
-保存：POST /reader3/saveBookProgress  { bookUrl, index, position? }   （需登录）
+读取：GET /reader3/getBookshelf → data.books[]（含 durChapterIndex / durChapterPos / durChapterTime / progressClientId）
+     或 POST /reader3/getShelfBook { url }
+保存：POST /reader3/saveBookProgress（JSON body 或查询串，需登录）
 ```
 
-- **读取进度**：后端没有 `getReadProgress` 接口；进度随书籍信息由 `getShelfBook` 返回。
-- **保存进度**：`saveBookProgress` 的必填字段是 `index`（章节序号）与 `bookUrl`，可选 `position`（章内滚动位置）；不是 `chapterUrl/chapterTitle/readProgress`。
-- 书架书籍对象含 `durChapterIndex` / `durChapterTitle` / `totalChapterNum`，前端据此定位续读章节。
+请求体：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `bookUrl` / `url` | string | 书籍 URL（必填，别名 `searchBook.bookUrl`） |
+| `index` | number | 章节序号（必填，`>= 0`；别名 `durChapterIndex`） |
+| `position` | number | 章内滚动位置（可选；别名 `durChapterPos`） |
+| `clientUpdatedAt` | number | **进度事件发生时间**（Unix 毫秒；别名 `durChapterTime`）。由客户端在产生进度时记录，重试/延迟发送沿用同一个值；缺省或 `<=0` 取服务端当前时间 |
+| `clientId` | string | 客户端标识（可选，同时间戳决胜用，见 4.5） |
+| `source` | string | 来源标记（可选，仅透传记录） |
+
+响应（`accepted=false` 也返回 HTTP 200）：
+
+```jsonc
+// 接受
+{ "isSuccess": true, "errorMsg": "", "data": {
+    "accepted": true, "reason": "updated",
+    "bookUrl": "https://...", "revision": 42,
+    "progress": { "durChapterIndex": 12, "durChapterPos": 350, "durChapterTime": 1797000000000,
+                  "durChapterTitle": "第十二章", "progressClientId": "dev-a" }
+} }
+// 旧进度被忽略
+{ "isSuccess": true, "errorMsg": "", "data": {
+    "accepted": false, "reason": "stale_progress",
+    "bookUrl": "https://...", "revision": 42,
+    "progress": { /* 服务端当前进度快照，前端应回写本地 */ }
+} }
+```
+
+- **比较规则**：`incoming > 现有` 接受；`incoming == 现有` 时按 `clientId` 字典序大者胜（同一 `clientId` 重复提交幂等接受）；`incoming < 现有` 返回 `stale_progress` 且不改书。
+- **未来时间钳制**：`clientUpdatedAt > 服务端当前时间 + 5 分钟` 时按 `now + 5min` 处理，防止设备时钟异常永远胜出。
+- **不递增 revision**：进度写入是字段级写入，不参与结构冲突，也不会返回 409；响应头仍带当前 `X-Bookshelf-Revision`。
+- `index < 0` 返回 400 `invalid_progress: index must be >= 0`；书不在书架返回 400 `书籍未加入书架`。
+- 服务端会顺带补全 `durChapterTitle` / `totalChapterNum` / `latestChapterTitle`（本地书读索引、网络书取目录，均在锁外完成）。
+
+批量进度（v237 新增）：
+
+```
+POST /reader3/bookshelf/progress/batch
+{ "clientId": "dev-a", "items": [
+    { "bookUrl": "https://...", "index": 3, "position": 120, "clientUpdatedAt": 1797000000000, "durChapterTitle": "第三章" }
+] }
+// → { "isSuccess": true, "data": {
+//      "revision": 42,
+//      "results": [ { "accepted": true, "reason": "updated", "bookUrl": "https://...", "revision": 42, "progress": { ... } } ]
+//   } }
+```
+
+- 每项独立按 LWW 判定，互不影响；顶层 `clientId` 作为 item 未传 `clientId` 时的默认值。
+- 缺 `bookUrl`/`index` 或 `index < 0` 的项直接跳过；书不在书架时该项 `reason: "book_not_found"`。
+- 仅当至少一项被接受时才写盘，同样不递增 revision。
 
 > 旧文档中的 `getReadProgress` / `saveReadProgress` / `cacheBookContent` 均为**幽灵接口**（后端未注册），调用必得 404，请勿使用。
+> 旧版秒级 `durChapterTime`（`< 1e12`）在读取/写入时自动按毫秒归一（×1000）。
+
+### 4.5 多端同步（书架 revision + 进度 LWW）★v237 新增
+
+一句话：**结构类写入走 revision 乐观锁（条件写），进度类写入走字段级 LWW；服务端以用户级锁串行化写入并原子落盘。**
+
+#### 4.5.1 读取书架与版本号
+
+`GET /reader3/getBookshelf` 的 `data` 从「书籍数组」改为对象（v237 起）：
+
+```json
+{
+  "revision": 42,
+  "updatedAt": 1797000000000,
+  "books": [ { "bookUrl": "...", "origin": "...", "durChapterIndex": 12, "updatedAt": 1796999999000, "progressClientId": "dev-a", "...": "其余 Book 字段不变" } ]
+}
+```
+
+响应头：
+
+| 响应头 | 示例 | 说明 |
+|--------|------|------|
+| `ETag` | `"bookshelf-rev-42"` | 与 `revision` 一一对应，可直接回传 `If-Match` |
+| `X-Bookshelf-Revision` | `42` | 所有涉及书架的接口（读/写成功）都会带当前 revision |
+| `Last-Modified` | `Sat, 12 Dec 2026 10:00:00 GMT` | 对应 `updatedAt` |
+
+> 兼容提示：前端解析时应兼容「数组（旧版）」与「对象（v237）」，拿不到 `revision` 时按 0 处理或重新拉取。
+
+#### 4.5.2 结构类写入：条件写 + 409 冲突
+
+以下写接口会递增 `revision`：`saveBook`、`saveBooks`、`/bookshelf/books/batch`、`/bookshelf/order`、`deleteBook(s)`、`setBookSource`、`uploadTxtBook`、`uploadEpubBook`。
+
+条件写统一取 revision 的优先级：**`If-Match` 头 > body `expectedRevision`**。`If-Match` 接受 `"bookshelf-rev-42"`、`bookshelf-rev-42` 或纯数字 `42`（弱校验前缀 `W/` 会被剥离）。
+
+必须带条件（否则 400）：
+
+- `POST /reader3/saveBooks`：请求体仍是 `Book[]`，只接受 `If-Match`；缺头返回 400 `invalid_request: If-Match header or expectedRevision required`。
+- `POST /reader3/bookshelf/books/batch`
+
+```jsonc
+// POST /reader3/bookshelf/books/batch
+// Header: If-Match: "bookshelf-rev-42"（或 body expectedRevision: 42）
+{
+  "mode": "upsert",            // upsert（默认）| merge | replace
+  "expectedRevision": 42,
+  "books": [ /* Book[] */ ]
+}
+// 成功 → data:
+{
+  "mode": "upsert",
+  "revision": 43,
+  "updatedAt": 1797000001000,
+  "added": 2, "updated": 1, "removed": 0,
+  "books": [ /* 写入后的完整书架 */ ]
+}
+```
+
+三种模式（均在同一把用户锁内一次提交、只写一次盘、只 +1 revision）：
+
+| mode | 语义 |
+|------|------|
+| `upsert` | 按 `bookUrl + origin` 匹配：已存在则字段级合并（保留旧的非空字段，进度不回退），不存在则新增并**按传入顺序置顶**（列表中靠后的新书排更前，便于追加式调用） |
+| `merge` | 与 `upsert` 相同的合并语义，语义化别名（WebDAV 合并恢复用） |
+| `replace` | 用传入列表整体替换书架（不在列表中的书被删除并清理章节/缓存），`removed` 返回删除数量 |
+
+- `POST /reader3/bookshelf/order`：只改顺序，不重写书籍内容。
+
+```jsonc
+{ "bookUrls": ["url-c", "url-a"], "expectedRevision": 42 }
+// → data: { "revision": 43, "updatedAt": 1797000001000, "books": [ /* 完整书架 */ ] }
+```
+
+未出现在 `bookUrls` 中的书保持原有相对顺序排在后面；未知 URL 忽略。
+
+**冲突响应（HTTP 409）**：
+
+```json
+{
+  "isSuccess": false,
+  "errorMsg": "BOOKSHELF_CONFLICT",
+  "data": { "revision": 43, "updatedAt": 1797000001000, "books": [ /* 服务端最新书架 */ ] }
+}
+```
+
+处理建议：客户端用 `data.revision` 覆盖本地缓存的 revision（并将 `data.books` 合并/替换本地书架）后重放操作；最多重试 2 次，仍冲突则提示用户刷新。所有冲突/失败/成功响应都带 `X-Bookshelf-Revision`。
+
+#### 4.5.3 服务端并发与存储保证
+
+- **用户级锁**：同一用户命名空间（`user_ns`）下的所有书架写操作（含单书保存、批量、排序、删书、换源、进度）在进程内异步互斥锁中串行执行，读操作在锁内读取一致快照。
+- **原子写**：先写同目录临时文件 `.{name}.{pid}.{uuid}.tmp`，`write_all` + `flush` + `sync_all` 后 `rename` 覆盖，写失败清理临时文件；并发读永不看到半截 JSON。
+- **文件格式 v2**：`bookshelf.json` 变为 `{ "version": 2, "revision": 42, "updatedAt": 1797000000000, "books": [...] }`。
+- **旧数据迁移**：首次读到旧数组（v1）时自动迁移为 v2（`revision=1`），并先备份原文件为 `bookshelf.json.bak`；文件损坏时从可恢复条目兜底重建，不静默清空。
+- **时间统一毫秒**：`durChapterTime`、`updatedAt`、`revision` 相关时间均为毫秒时间戳；旧秒级值（`< 1e12`）自动 ×1000。
+- **限制**：锁为进程内锁，**不支持多个服务实例共享同一数据目录**（多副本部署需前置单实例或改用共享存储锁）。
+
+#### 4.5.4 常见错误码
+
+| HTTP | errorMsg / 字段 | 场景 |
+|------|-----------------|------|
+| 400 | `invalid_request: If-Match header or expectedRevision required` | 条件写缺版本号 |
+| 400 | `invalid_request: unsupported mode xxx` | `books/batch` 的 `mode` 非法 |
+| 400 | `invalid_progress: index must be >= 0` | 进度 `index` 为负 |
+| 400 | `书籍未加入书架` | 给不在书架的书报进度 |
+| 400 | `NEED_LOGIN` | 未登录/无写权限 |
+| 409 | `BOOKSHELF_CONFLICT` | revision 不匹配，`data` 为最新书架 |
+| 200 | `data.accepted=false, data.reason="stale_progress"` | 进度被较新记录覆盖，忽略且回写本地 |
+| 200 | `data.results[].reason="book_not_found"` | 批量进度中该书不在书架 |
 
 ---
 
@@ -351,6 +513,7 @@ GET /reader3/cover?path=<来源>&accessToken=<token>&secureKey=<key>
 | v1.0.48.218 | 无接口变动 | 本地书禁止切换书源（前端拦截）、书架排序同步、暗色白边、缓存页返回栈调整；**后端代码零改动，后端版本保持 1.0.48+7** |
 | v1.0.48+8（前端 v1.0.48.219） | `GET /reader3/cover` 响应内容变动 | AVIF/HEIC 封面由后端用内置 ffmpeg 转 JPEG 返回（`Content-Type: image/jpeg`），解决 KOReader/PW3 无 libavif 无法解码问题；请求结构不变，仅响应类型对 AVIF/HEIC 变化。**后端版本升至 1.0.48+8**；已归档 cover.md |
 | v1.0.48+9（前端 v1.0.48.221） | 新增 `POST /reader3/createWebdavFolder` | 面向应用前端的 WebDAV 管理接口（accessToken 鉴权），在指定目录下创建文件夹；请求体 `{ parent?, name }`，含路径穿越防护。**后端版本升至 1.0.48+9**；已归档 INTEGRATION.md 3.10 节 |
+| v1.0.48.237（后端 1.0.48+25） | 书架多端同步改造（新增 3 接口 + 多个接口响应/语义变动） | ① `GET /reader3/getBookshelf` 返回 `{revision, updatedAt, books}`（兼容数组解析），响应头带 `ETag: "bookshelf-rev-N"` / `X-Bookshelf-Revision` / `Last-Modified`；② 所有书架写类接口响应带 `X-Bookshelf-Revision`，成功写递增 `revision`；③ 新增 `POST /reader3/bookshelf/books/batch`（`mode: upsert\|merge\|replace`，条件写）、`POST /reader3/bookshelf/order`（条件写排序）、`POST /reader3/bookshelf/progress/batch`（批量进度）；④ `POST /reader3/saveBooks` 改为强制条件写（`If-Match` 必填，冲突 409 `BOOKSHELF_CONFLICT` + 最新书架）；⑤ `POST /reader3/saveBookProgress` 改为字段级 LWW（`clientUpdatedAt`/`clientId` 入参，返回 `{accepted, reason, bookUrl, revision, progress}`，旧进度 HTTP 200 + `stale_progress`，不递增 revision）；⑥ `saveBook` 字段级合并不再用旧快照覆盖新进度、新书置顶；`setBookSource` 锁内原位替换；⑦ 服务端用户级锁 + 原子落盘 + `bookshelf.json` v2 格式（旧数组自动迁移并备份 `.bak`）、时间统一毫秒。**后端版本升至 1.0.48+25**；详见 3.5 / 4.4 / 4.5 节 |
 
 > 归档规则（长期）：**只要后端接口有任何变动，必须同步更新 `docs/api/` 对应文档**，
 > 并在本表追加一行。另：**每次修改后端代码必须提升后端版本号**（`Cargo.toml` 的 `1.0.48+N` 加 1）并重编双架构二进制。
@@ -363,7 +526,8 @@ GET /reader3/cover?path=<来源>&accessToken=<token>&secureKey=<key>
 - [ ] 登录后业务接口带 `Authorization: Bearer <token>`；资源类请求（封面/图片/SSE）鉴权走 query。
 - [ ] 获取正文时传 `bookUrl`（若已知），避免缓存未命中。
 - [ ] 封面用 `cover` 统一接口，按 `customCoverUrl || coverUrl` 取值，`<img>` 无法带 Header 时拼 query。
-- [ ] 书架顺序调整后调 `saveBooks` 全量写回；打开书籍后置顶同样走 `saveBooks`。
+- [ ] 书架顺序调整用 `POST /reader3/bookshelf/order`（或 `saveBooks` 带 `If-Match`）；加书/批量导入用 `/reader3/bookshelf/books/batch`；收到 409 `BOOKSHELF_CONFLICT` 时用 `data.revision` + `data.books` 同步后重试（最多 2 次）。
+- [ ] 报进度带 `clientUpdatedAt`（事件产生时间，重试复用）与 `clientId`；`accepted=false` 时把返回的 `progress` 回写本地，不重试、不弹窗。
 - [ ] 本地书**不调用 `setBookSource`**；换源页仅用其搜索结果补封面。
 - [ ] SSE 类接口用 EventSource / 流式读取，处理 `message` / `end` / `error`。
 - [ ] 视频/AI 代理等长任务接口做好取消与进度轮询。

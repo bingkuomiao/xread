@@ -30,4 +30,8 @@ pub struct Book {
     pub update_time: Option<String>,
     pub can_re_name: Option<String>,
     pub download_urls: Option<String>,
+    /// 单本书最近一次写入时间（Unix 毫秒，服务端维护），用于前端合并与排查。
+    pub updated_at: Option<i64>,
+    /// 最近一次被接受的进度写入来自哪个客户端（用于同时间戳决胜与排查）。
+    pub progress_client_id: Option<String>,
 }

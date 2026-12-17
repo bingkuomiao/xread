@@ -25,6 +25,7 @@ import {
   requestOpenAISpeechAudio,
 } from '../utils/openaiSpeech'
 import { getAccessToken } from '../utils/secureAccess'
+import { getClientId } from '../utils/clientIdentity'
 
 const READER_SESSION_KEY = 'reader-last-session'
 const READER_READ_HISTORY_PREFIX = 'reader-read-history:'
@@ -212,6 +213,9 @@ export const useReaderStore = defineStore('reader', () => {
   const readChapterKeys = ref<Set<string>>(new Set())
   const progressDirty = ref(false)
   const lastServerProgressKey = ref('')
+  // 当前进度的「事件发生时间」（Unix 毫秒）：切章/滚动时更新，重试或延迟发送沿用该值，
+  // 服务端据此做字段级 LWW，避免迟到的旧进度覆盖新进度。
+  const progressEventAt = ref(0)
   // 滚动写盘节流：滚动时 chapterScrollProgress 高频变化，整本书+全目录的 session
   // 序列化开销大，改为 trailing 合并写入；换章等关键节点仍走 saveReaderSession 立即写。
   let sessionSaveTimer: number | null = null
@@ -408,6 +412,9 @@ export const useReaderStore = defineStore('reader', () => {
       bookUrl: book.value.bookUrl,
       index,
       position: encodeServerProgress(progress),
+      clientUpdatedAt: progressEventAt.value || Date.now(),
+      clientId: getClientId(),
+      source: 'reader',
     }
   }
 
@@ -1216,6 +1223,7 @@ export const useReaderStore = defineStore('reader', () => {
     loadReadChapterHistory(b)
     progressDirty.value = false
     lastServerProgressKey.value = ''
+    progressEventAt.value = 0
     chaptersLoading.value = true
     try {
       chapters.value = await getChapterList({
@@ -1232,13 +1240,15 @@ export const useReaderStore = defineStore('reader', () => {
   }
 
   function setActiveChapterState(index: number, chapterContent: string, progress = 0) {
+    const eventAt = Date.now()
     currentIndex.value = index
     content.value = chapterContent
     chapterScrollProgress.value = Math.max(0, Math.min(1, progress))
+    progressEventAt.value = eventAt
     if (book.value) {
       book.value.durChapterIndex = index
       book.value.durChapterTitle = chapters.value[index]?.title || book.value.durChapterTitle
-      book.value.durChapterTime = Date.now()
+      book.value.durChapterTime = eventAt
       const shelfBook = shelfStore.books.find((item) => item.bookUrl === book.value?.bookUrl)
       if (shelfBook) {
         shelfBook.durChapterIndex = book.value.durChapterIndex
@@ -1258,9 +1268,26 @@ export const useReaderStore = defineStore('reader', () => {
   async function persistProgress(index = currentIndex.value, progress = chapterScrollProgress.value) {
     const payload = currentServerProgressPayload(index, progress)
     if (!payload) return
-    await saveBookProgress(payload).then(() => {
+    await saveBookProgress(payload).then((result) => {
       progressDirty.value = false
       lastServerProgressKey.value = `${payload.bookUrl}::${payload.index}::${payload.position}`
+      // 旧进度被忽略（stale_progress）：不弹窗、不重试，仅把本地缓存同步为服务端当前进度。
+      if (result && result.accepted === false && result.progress) {
+        const p = result.progress
+        if (typeof p.durChapterIndex !== 'undefined' && book.value) {
+          book.value.durChapterIndex = p.durChapterIndex
+          if (typeof p.durChapterPos !== 'undefined') book.value.durChapterPos = p.durChapterPos
+          if (p.durChapterTitle) book.value.durChapterTitle = p.durChapterTitle
+          if (typeof p.durChapterTime === 'number') book.value.durChapterTime = p.durChapterTime
+          const shelfBook = shelfStore.books.find((item) => item.bookUrl === book.value?.bookUrl)
+          if (shelfBook) {
+            shelfBook.durChapterIndex = p.durChapterIndex
+            if (typeof p.durChapterPos !== 'undefined') shelfBook.durChapterPos = p.durChapterPos
+            if (p.durChapterTitle) shelfBook.durChapterTitle = p.durChapterTitle
+            if (typeof p.durChapterTime === 'number') shelfBook.durChapterTime = p.durChapterTime
+          }
+        }
+      }
     }).catch(() => undefined)
   }
 
@@ -1501,6 +1528,7 @@ export const useReaderStore = defineStore('reader', () => {
 
   function setChapterScrollProgress(value: number) {
     chapterScrollProgress.value = Math.max(0, Math.min(1, value))
+    progressEventAt.value = Date.now()
     syncLocalBookProgress(chapterScrollProgress.value)
     scheduleReaderSessionSave()
     markProgressDirty()

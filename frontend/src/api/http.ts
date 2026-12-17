@@ -15,6 +15,20 @@ function dispatchAuthChallenge(kind: 'need-login' | 'need-admin') {
   window.dispatchEvent(new CustomEvent(kind))
 }
 
+export class ApiError extends Error {
+  status?: number
+  errorMsg: string
+  data?: unknown
+
+  constructor(message: string, opts: { status?: number; errorMsg?: string; data?: unknown } = {}) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = opts.status
+    this.errorMsg = opts.errorMsg ?? message
+    this.data = opts.data
+  }
+}
+
 const http = axios.create({
   baseURL: '/reader3',
   timeout: 120000,
@@ -44,25 +58,45 @@ http.interceptors.response.use(
     if (!data.isSuccess) {
       const challenge = detectAuthChallenge(data.errorMsg, data.data)
       if (challenge) dispatchAuthChallenge(challenge)
-      return Promise.reject(new Error(friendlyAuthMessage(data.errorMsg || '请求失败')))
+      const message = friendlyAuthMessage(data.errorMsg || '请求失败')
+      return Promise.reject(
+        new ApiError(message, {
+          status: response.status,
+          errorMsg: data.errorMsg || '',
+          data: data.data,
+        }),
+      )
     }
     // Return unwrapped data
     response.data = data.data
     return response
   },
   (error) => {
+    const status = error.response?.status as number | undefined
     const data = error.response?.data as Partial<ApiResponse> | undefined
     if (data && typeof data === 'object') {
       const challenge = detectAuthChallenge(data.errorMsg, data.data)
       if (challenge) dispatchAuthChallenge(challenge)
       if (typeof data.errorMsg === 'string' && data.errorMsg.trim()) {
-        return Promise.reject(new Error(friendlyAuthMessage(data.errorMsg)))
+        return Promise.reject(
+          new ApiError(friendlyAuthMessage(data.errorMsg), {
+            status,
+            errorMsg: data.errorMsg,
+            data: data.data,
+          }),
+        )
       }
     }
-    if (error.response?.status === 401) {
+    if (status === 401) {
       dispatchAuthChallenge('need-login')
     }
-    return Promise.reject(new Error(error.message || '请求失败'))
+    return Promise.reject(
+      new ApiError(error.message || '请求失败', {
+        status,
+        data: data?.data,
+        errorMsg: data?.errorMsg,
+      }),
+    )
   }
 )
 

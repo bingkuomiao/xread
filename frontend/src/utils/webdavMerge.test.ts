@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 // mock 所有依赖 API：验证合并调用哪些写接口、写了什么
 const m = vi.hoisted(() => ({
   getBookshelf: vi.fn(),
-  saveBooks: vi.fn(),
+  mergeBooks: vi.fn(),
   getBookGroups: vi.fn(),
   saveBookGroup: vi.fn(),
   getBookmarks: vi.fn(),
@@ -18,10 +18,10 @@ const m = vi.hoisted(() => ({
 
 vi.mock('../api/bookshelf', () => ({
   getBookshelf: m.getBookshelf,
-  saveBooks: m.saveBooks,
+  mergeBooks: m.mergeBooks,
   saveBookGroup: m.saveBookGroup,
   getBookGroups: m.getBookGroups,
-  deleteBooks: vi.fn(() => { throw new Error('合并恢复不应调用 deleteBooks') }),
+  withShelfConflictRetry: vi.fn((op: () => Promise<unknown>) => op()),
 }))
 vi.mock('../api/bookmark', () => ({ getBookmarks: m.getBookmarks, saveBookmarks: m.saveBookmarks, deleteBookmarks: vi.fn() }))
 vi.mock('../api/replaceRule', () => ({ getReplaceRules: m.getReplaceRules, saveReplaceRules: m.saveReplaceRules, deleteReplaceRules: vi.fn() }))
@@ -51,16 +51,19 @@ describe('mergeWebdavBackup', () => {
     ;(globalThis as any).localStorage = storage
     vi.clearAllMocks()
     m.getBookshelf.mockResolvedValue([])
-    m.saveBooks.mockResolvedValue([])
+    m.mergeBooks.mockResolvedValue({ revision: 2, updatedAt: 1, books: [] })
   })
 
   it('按 bookUrl+origin 去重，进度较新者胜出', async () => {
     m.getBookshelf.mockResolvedValue([book('A', 'u1', 'net', 100)])
     const p = payload([book('A', 'u1', 'net', 200), book('B', 'u2', 'net', 50)])
     await mergeWebdavBackup(p)
-    const saved = m.saveBooks.mock.calls[0][0] as Book[]
+    const saved = m.mergeBooks.mock.calls[0][0] as Book[]
     expect(saved).toHaveLength(2)
     expect(saved.find((b) => b.bookUrl === 'u1')?.durChapterTime).toBe(200)
+    // 当前进度更新的书不写回：只提交需要新增/更新的条目
+    expect(saved.map((b) => b.bookUrl)).toContain('u1')
+    expect(saved.map((b) => b.bookUrl)).toContain('u2')
   })
 
   it('备份中的书源/RSS/书签/净化规则按 upsert 写入，不清空现有数据', async () => {

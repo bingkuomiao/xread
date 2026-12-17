@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useAppStore } from './app'
 import { useReaderStore } from './reader'
-import { getBookContent } from '../api/bookshelf'
+import { getBookContent, saveBookProgress } from '../api/bookshelf'
 import { getBrowserCachedChapter, setBrowserCachedChapter } from '../utils/browserCache'
 
 vi.mock('../api/bookshelf', () => ({
@@ -119,5 +119,43 @@ describe('reader local txt chapters', () => {
 
     expect(getBrowserCachedChapter).not.toHaveBeenCalled()
     expect(getBookContent).toHaveBeenCalledWith(expect.objectContaining({ refresh: 1 }))
+  })
+  it('进度写入携带事件时间戳与 clientId，重试沿用事件时间', async () => {
+    const { readerStore } = setupLocalBook()
+    vi.mocked(saveBookProgress).mockResolvedValue({
+      accepted: true,
+      reason: 'updated',
+      bookUrl: 'local-txt:abc123',
+      revision: 1,
+      progress: {},
+    } as never)
+    readerStore.setActiveChapterState(0, '正文', 0.5)
+    await readerStore.flushProgressToServer(true)
+    const payload = vi.mocked(saveBookProgress).mock.calls[0][0]
+    expect(payload).toMatchObject({
+      bookUrl: 'local-txt:abc123',
+      index: 0,
+      source: 'reader',
+    })
+    expect(typeof payload.clientUpdatedAt).toBe('number')
+    expect(typeof payload.clientId).toBe('string')
+    expect((payload.clientId || '').length).toBeGreaterThan(0)
+  })
+
+  it('进度收到 stale_progress 时把本地缓存同步为服务端当前进度', async () => {
+    const { readerStore } = setupLocalBook()
+    vi.mocked(saveBookProgress).mockResolvedValue({
+      accepted: false,
+      reason: 'stale_progress',
+      bookUrl: 'local-txt:abc123',
+      revision: 1,
+      progress: { durChapterIndex: 9, durChapterPos: 321, durChapterTitle: '第九章', durChapterTime: 5000 },
+    } as never)
+    readerStore.setActiveChapterState(0, '正文', 0)
+    await readerStore.persistProgress(0, 0)
+    expect(readerStore.book?.durChapterIndex).toBe(9)
+    expect(readerStore.book?.durChapterPos).toBe(321)
+    expect(readerStore.book?.durChapterTitle).toBe('第九章')
+    expect(readerStore.book?.durChapterTime).toBe(5000)
   })
 })

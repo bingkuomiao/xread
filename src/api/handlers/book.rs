@@ -2,6 +2,7 @@ use crate::api::auth::AuthContext;
 use crate::api::AppState;
 use crate::error::error::{ApiResponse, AppError};
 use crate::model::{book::Book, book_source::BookSource, search::SearchBook};
+use crate::service::book_service::{BatchBooksMode, ProgressUpdate};
 use crate::service::local_epub_book::{
     is_local_epub_origin, is_local_epub_url, LOCAL_EPUB_ORIGIN, MAX_EPUB_UPLOAD_BYTES,
 };
@@ -12,7 +13,7 @@ use crate::util::image_compat::transcode_to_jpeg_if_needed;
 use crate::util::text::{normalize_source_url, repair_encoded_url};
 use axum::body::Body;
 use axum::body::Bytes;
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response, Sse};
 use axum::{
@@ -33,6 +34,81 @@ const MAX_AVAILABLE_RESULT_LIMIT: usize = 100;
 const DEFAULT_AVAILABLE_CONCURRENT_COUNT: usize = 8;
 const MAX_AVAILABLE_CONCURRENT_COUNT: usize = 20;
 const AVAILABLE_SOURCE_SSE_RESULT_LIMIT: usize = 5;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressBatchItemRequest {
+    url: Option<String>,
+    book_url: Option<String>,
+    #[serde(alias = "durChapterIndex")]
+    index: Option<i32>,
+    #[serde(alias = "durChapterPos")]
+    position: Option<i32>,
+    #[serde(alias = "durChapterTime")]
+    client_updated_at: Option<i64>,
+    client_id: Option<String>,
+    dur_chapter_title: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressBatchRequest {
+    items: Vec<ProgressBatchItemRequest>,
+    client_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookshelfBatchRequest {
+    mode: Option<String>,
+    books: Vec<Book>,
+    expected_revision: Option<u64>,
+    #[allow(dead_code)]
+    client_id: Option<String>,
+    #[allow(dead_code)]
+    client_updated_at: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookshelfOrderRequest {
+    book_urls: Vec<String>,
+    expected_revision: Option<u64>,
+}
+
+fn parse_etag_revision(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim().trim_start_matches("W/").trim_matches('"').trim();
+    trimmed
+        .strip_prefix("bookshelf-rev-")
+        .unwrap_or(trimmed)
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+fn expected_revision_from(headers: &HeaderMap, body: Option<u64>) -> Option<u64> {
+    headers
+        .get(header::IF_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_etag_revision)
+        .or(body)
+}
+
+fn apply_revision_headers(res: &mut Response, revision: u64) {
+    let headers = res.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&revision.to_string()) {
+        headers.insert("x-bookshelf-revision", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&format!("\"bookshelf-rev-{}\"", revision)) {
+        headers.insert(header::ETAG, v);
+    }
+}
+
+fn ok_response_with_revision(data: Value, revision: u64) -> Response {
+    let mut res = Json(ApiResponse::ok(data)).into_response();
+    apply_revision_headers(&mut res, revision);
+    res
+}
 
 #[derive(Debug, Deserialize)]
 pub struct SearchBookRequest {
@@ -118,18 +194,27 @@ pub struct DeleteCacheRequest {
     book_url: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct SaveBookProgressRequest {
     url: Option<String>,
     #[serde(rename = "bookUrl")]
     book_url: Option<String>,
+    #[serde(rename = "index", alias = "durChapterIndex")]
     index: Option<i32>,
+    #[serde(rename = "position", alias = "durChapterPos")]
     position: Option<i32>,
+    /// 进度事件发生时间（Unix 毫秒，客户端产生进度时记录，重试/延迟发送沿用）。
+    #[serde(rename = "clientUpdatedAt", alias = "durChapterTime")]
+    client_updated_at: Option<i64>,
+    #[serde(rename = "clientId")]
+    client_id: Option<String>,
+    #[serde(rename = "source")]
+    source: Option<String>,
     #[serde(rename = "searchBook")]
     search_book: Option<SearchBookRef>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct SearchBookRef {
     #[serde(rename = "bookUrl")]
     book_url: Option<String>,
@@ -1105,16 +1190,22 @@ pub async fn delete_book_cache(
 pub async fn get_bookshelf(
     State(state): State<AppState>,
     auth: AuthContext,
-) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
+) -> Result<Response, AppError> {
     let user_ns = state
         .user_service
         .resolve_read_user_ns(auth.access_token(), auth.secure_key(), auth.user_ns())
         .await
         .map_err(|_| AppError::BadRequest("NEED_LOGIN".to_string()))?;
-    let list = state.book_service.get_bookshelf(&user_ns).await?;
-    Ok(Json(ApiResponse::ok(
-        serde_json::to_value(list).unwrap_or_default(),
-    )))
+    let meta = state.book_service.get_bookshelf_meta(&user_ns).await?;
+    let updated_at = meta.updated_at;
+    let revision = meta.revision;
+    let mut res = ok_response_with_revision(serde_json::to_value(meta).unwrap_or_default(), revision);
+    if let Some(last_modified) = crate::util::time::format_http_date(updated_at) {
+        if let Ok(v) = HeaderValue::from_str(&last_modified) {
+            res.headers_mut().insert(header::LAST_MODIFIED, v);
+        }
+    }
+    Ok(res)
 }
 
 async fn read_limited_multipart_field(
@@ -1158,7 +1249,7 @@ pub async fn upload_txt_book(
     State(state): State<AppState>,
     auth: AuthContext,
     mut multipart: Multipart,
-) -> Result<Json<ApiResponse<Value>>, AppError> {
+) -> Result<Response, AppError> {
     // 本地书导入受账号「本地存储」权限控制（安全模式）。
     let user_ns = state
         .user_service
@@ -1230,16 +1321,22 @@ pub async fn upload_txt_book(
         return Err(err);
     }
     let saved = state.book_service.save_book(&user_ns, book).await?;
-    Ok(Json(ApiResponse::ok(
+    let revision = state
+        .book_service
+        .get_bookshelf_revision(&user_ns)
+        .await
+        .unwrap_or(0);
+    Ok(ok_response_with_revision(
         serde_json::to_value(saved).unwrap_or_default(),
-    )))
+        revision,
+    ))
 }
 
 pub async fn upload_epub_book(
     State(state): State<AppState>,
     auth: AuthContext,
     mut multipart: Multipart,
-) -> Result<Json<ApiResponse<Value>>, AppError> {
+) -> Result<Response, AppError> {
     // 本地书导入受账号「本地存储」权限控制（安全模式）。
     let user_ns = state
         .user_service
@@ -1285,16 +1382,22 @@ pub async fn upload_epub_book(
         return Err(err);
     }
     let saved = state.book_service.save_book(&user_ns, book).await?;
-    Ok(Json(ApiResponse::ok(
+    let revision = state
+        .book_service
+        .get_bookshelf_revision(&user_ns)
+        .await
+        .unwrap_or(0);
+    Ok(ok_response_with_revision(
         serde_json::to_value(saved).unwrap_or_default(),
-    )))
+        revision,
+    ))
 }
 
 pub async fn save_book(
     State(state): State<AppState>,
     auth: AuthContext,
     Json(mut book): Json<Book>,
-) -> Result<Json<ApiResponse<Value>>, AppError> {
+) -> Result<Response, AppError> {
     let user_ns = state
         .user_service
         .resolve_write_user_ns(auth.access_token(), auth.secure_key(), auth.user_ns())
@@ -1330,21 +1433,33 @@ pub async fn save_book(
     }
 
     let saved = state.book_service.save_book(&user_ns, book).await?;
-    Ok(Json(ApiResponse::ok(
+    let revision = state
+        .book_service
+        .get_bookshelf_revision(&user_ns)
+        .await
+        .unwrap_or(0);
+    Ok(ok_response_with_revision(
         serde_json::to_value(saved).unwrap_or_default(),
-    )))
+        revision,
+    ))
 }
 
 pub async fn save_books(
     State(state): State<AppState>,
     auth: AuthContext,
+    headers: HeaderMap,
     Json(mut books): Json<Vec<Book>>,
-) -> Result<Json<ApiResponse<Value>>, AppError> {
+) -> Result<Response, AppError> {
     let user_ns = state
         .user_service
         .resolve_write_user_ns(auth.access_token(), auth.secure_key(), auth.user_ns())
         .await
         .map_err(|_| AppError::BadRequest("NEED_LOGIN".to_string()))?;
+    let expected_revision = expected_revision_from(&headers, None).ok_or_else(|| {
+        AppError::BadRequest(
+            "invalid_request: If-Match header or expectedRevision required".to_string(),
+        )
+    })?;
 
     for book in &mut books {
         if book.book_url.trim().is_empty() {
@@ -1361,10 +1476,14 @@ pub async fn save_books(
         }
     }
 
-    let saved = state.book_service.save_books(&user_ns, books).await?;
-    Ok(Json(ApiResponse::ok(
+    let (saved, revision) = state
+        .book_service
+        .save_books_expected(&user_ns, books, expected_revision)
+        .await?;
+    Ok(ok_response_with_revision(
         serde_json::to_value(saved).unwrap_or_default(),
-    )))
+        revision,
+    ))
 }
 
 pub async fn set_book_source(
@@ -1372,7 +1491,7 @@ pub async fn set_book_source(
     auth: AuthContext,
     Query(q): Query<SetBookSourceRequest>,
     body: Bytes,
-) -> Result<Json<ApiResponse<Value>>, AppError> {
+) -> Result<Response, AppError> {
     let user_ns = state
         .user_service
         .resolve_write_user_ns(auth.access_token(), auth.secure_key(), auth.user_ns())
@@ -1463,25 +1582,26 @@ pub async fn set_book_source(
         }
     }
 
-    let saved = state.book_service.save_book(&user_ns, updated).await?;
-    if old_book_url != saved.book_url {
-        let delete_old = Book {
-            book_url: old_book_url,
-            ..Book::default()
-        };
-        let _ = state.book_service.delete_book(&user_ns, &delete_old).await;
-    }
-
-    Ok(Json(ApiResponse::ok(
+    let saved = state
+        .book_service
+        .replace_book(&user_ns, &old_book_url, updated)
+        .await?;
+    let revision = state
+        .book_service
+        .get_bookshelf_revision(&user_ns)
+        .await
+        .unwrap_or(0);
+    Ok(ok_response_with_revision(
         serde_json::to_value(saved).unwrap_or_default(),
-    )))
+        revision,
+    ))
 }
 
 pub async fn delete_book(
     State(state): State<AppState>,
     auth: AuthContext,
     Json(book): Json<Book>,
-) -> Result<Json<ApiResponse<Value>>, AppError> {
+) -> Result<Response, AppError> {
     let user_ns = state
         .user_service
         .resolve_write_user_ns(auth.access_token(), auth.secure_key(), auth.user_ns())
@@ -1494,14 +1614,22 @@ pub async fn delete_book(
     }
     cleanup_ai_book_memories(&state, &user_ns, &removed_books).await;
     cleanup_local_book_files(&state, &user_ns, &removed_books).await;
-    Ok(Json(ApiResponse::ok(serde_json::json!("删除书籍成功"))))
+    let revision = state
+        .book_service
+        .get_bookshelf_revision(&user_ns)
+        .await
+        .unwrap_or(0);
+    Ok(ok_response_with_revision(
+        serde_json::json!("删除书籍成功"),
+        revision,
+    ))
 }
 
 pub async fn delete_books(
     State(state): State<AppState>,
     auth: AuthContext,
     Json(books): Json<Vec<Book>>,
-) -> Result<Json<ApiResponse<Value>>, AppError> {
+) -> Result<Response, AppError> {
     let user_ns = state
         .user_service
         .resolve_write_user_ns(auth.access_token(), auth.secure_key(), auth.user_ns())
@@ -1511,7 +1639,15 @@ pub async fn delete_books(
     let count = state.book_service.delete_books(&user_ns, books).await?;
     cleanup_ai_book_memories(&state, &user_ns, &removed_books).await;
     cleanup_local_book_files(&state, &user_ns, &removed_books).await;
-    Ok(Json(ApiResponse::ok(serde_json::json!({"deleted": count}))))
+    let revision = state
+        .book_service
+        .get_bookshelf_revision(&user_ns)
+        .await
+        .unwrap_or(0);
+    Ok(ok_response_with_revision(
+        serde_json::json!({"deleted": count}),
+        revision,
+    ))
 }
 
 pub async fn save_book_progress(
@@ -1519,7 +1655,7 @@ pub async fn save_book_progress(
     auth: AuthContext,
     Query(q): Query<SaveBookProgressRequest>,
     body: Option<Json<SaveBookProgressRequest>>,
-) -> Result<Json<ApiResponse<Value>>, AppError> {
+) -> Result<Response, AppError> {
     let user_ns = state
         .user_service
         .resolve_write_user_ns(auth.access_token(), auth.secure_key(), auth.user_ns())
@@ -1535,6 +1671,11 @@ pub async fn save_book_progress(
     let index = req
         .index
         .ok_or_else(|| AppError::BadRequest("index required".to_string()))?;
+    if index < 0 {
+        return Err(AppError::BadRequest(
+            "invalid_progress: index must be >= 0".to_string(),
+        ));
+    }
 
     let shelf_book = state
         .book_service
@@ -1542,8 +1683,10 @@ pub async fn save_book_progress(
         .await?
         .ok_or_else(|| AppError::BadRequest("书籍未加入书架".to_string()))?;
 
-    let mut updated = shelf_book.clone();
+    // 章节标题/总章数解析可能涉及网络请求，放在锁外完成，避免长时间占用用户书架锁。
     let mut chapter_title: Option<String> = None;
+    let mut total_chapter_num: Option<i32> = None;
+    let mut latest_chapter_title: Option<String> = None;
     if is_local_txt_origin(&shelf_book.origin) || is_local_txt_url(&shelf_book.book_url) {
         if let Ok(chapters) = state
             .local_txt_book_service
@@ -1553,9 +1696,9 @@ pub async fn save_book_progress(
             if index >= 0 && (index as usize) < chapters.len() {
                 chapter_title = Some(chapters[index as usize].title.clone());
             }
-            updated.total_chapter_num = Some(chapters.len() as i32);
+            total_chapter_num = Some(chapters.len() as i32);
             if let Some(last) = chapters.last() {
-                updated.latest_chapter_title = Some(last.title.clone());
+                latest_chapter_title = Some(last.title.clone());
             }
         }
     } else if is_local_epub_origin(&shelf_book.origin) || is_local_epub_url(&shelf_book.book_url) {
@@ -1567,9 +1710,9 @@ pub async fn save_book_progress(
             if index >= 0 && (index as usize) < chapters.len() {
                 chapter_title = Some(chapters[index as usize].title.clone());
             }
-            updated.total_chapter_num = Some(chapters.len() as i32);
+            total_chapter_num = Some(chapters.len() as i32);
             if let Some(last) = chapters.last() {
-                updated.latest_chapter_title = Some(last.title.clone());
+                latest_chapter_title = Some(last.title.clone());
             }
         }
     } else if let (Some(toc_url), Ok(Some(source))) = (
@@ -1587,23 +1730,142 @@ pub async fn save_book_progress(
             if index >= 0 && (index as usize) < chapters.len() {
                 chapter_title = Some(chapters[index as usize].title.clone());
             }
-            updated.total_chapter_num = Some(chapters.len() as i32);
+            total_chapter_num = Some(chapters.len() as i32);
             if let Some(last) = chapters.last() {
-                updated.latest_chapter_title = Some(last.title.clone());
+                latest_chapter_title = Some(last.title.clone());
             }
         }
     }
-    updated.dur_chapter_index = Some(index);
-    updated.dur_chapter_time = Some(crate::util::time::now_ts());
-    if let Some(title) = chapter_title {
-        updated.dur_chapter_title = Some(title);
-    }
-    if let Some(pos) = req.position {
-        updated.dur_chapter_pos = Some(pos);
-    }
 
-    let _ = state.book_service.save_book(&user_ns, updated).await?;
-    Ok(Json(ApiResponse::ok(serde_json::json!(""))))
+    let outcome = state
+        .book_service
+        .apply_progress(
+            &user_ns,
+            &book_url,
+            ProgressUpdate {
+                index,
+                position: req.position,
+                chapter_title,
+                total_chapter_num,
+                latest_chapter_title,
+                client_updated_at: req.client_updated_at,
+                client_id: req.client_id,
+            },
+        )
+        .await?;
+    let revision = outcome.revision;
+    Ok(ok_response_with_revision(
+        serde_json::to_value(outcome).unwrap_or_default(),
+        revision,
+    ))
+}
+
+pub async fn save_book_progress_batch(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<ProgressBatchRequest>,
+) -> Result<Response, AppError> {
+    let user_ns = state
+        .user_service
+        .resolve_write_user_ns(auth.access_token(), auth.secure_key(), auth.user_ns())
+        .await
+        .map_err(|_| AppError::BadRequest("NEED_LOGIN".to_string()))?;
+    let mut items: Vec<(String, ProgressUpdate)> = Vec::with_capacity(req.items.len());
+    for item in req.items {
+        let Some(raw_url) = item.book_url.or(item.url) else {
+            continue;
+        };
+        let Some(index) = item.index else { continue };
+        if index < 0 {
+            continue;
+        }
+        items.push((
+            repair_encoded_url(&raw_url),
+            ProgressUpdate {
+                index,
+                position: item.position,
+                chapter_title: item.dur_chapter_title,
+                total_chapter_num: None,
+                latest_chapter_title: None,
+                client_updated_at: item.client_updated_at,
+                client_id: item.client_id,
+            },
+        ));
+    }
+    let outcome = state
+        .book_service
+        .apply_progress_batch(&user_ns, req.client_id, items)
+        .await?;
+    let revision = outcome.revision;
+    Ok(ok_response_with_revision(
+        serde_json::to_value(outcome).unwrap_or_default(),
+        revision,
+    ))
+}
+
+pub async fn bookshelf_batch(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    headers: HeaderMap,
+    Json(req): Json<BookshelfBatchRequest>,
+) -> Result<Response, AppError> {
+    let user_ns = state
+        .user_service
+        .resolve_write_user_ns(auth.access_token(), auth.secure_key(), auth.user_ns())
+        .await
+        .map_err(|_| AppError::BadRequest("NEED_LOGIN".to_string()))?;
+    let expected = expected_revision_from(&headers, req.expected_revision).ok_or_else(|| {
+        AppError::BadRequest(
+            "invalid_request: If-Match header or expectedRevision required".to_string(),
+        )
+    })?;
+    let mode = match req.mode.as_deref().unwrap_or("upsert") {
+        "upsert" => BatchBooksMode::Upsert,
+        "merge" => BatchBooksMode::Merge,
+        "replace" => BatchBooksMode::Replace,
+        other => {
+            return Err(AppError::BadRequest(format!(
+                "invalid_request: unsupported mode {}",
+                other
+            )))
+        }
+    };
+    let outcome = state
+        .book_service
+        .batch_save_books(&user_ns, mode, req.books, Some(expected))
+        .await?;
+    let revision = outcome.revision;
+    Ok(ok_response_with_revision(
+        serde_json::to_value(outcome).unwrap_or_default(),
+        revision,
+    ))
+}
+
+pub async fn bookshelf_order(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    headers: HeaderMap,
+    Json(req): Json<BookshelfOrderRequest>,
+) -> Result<Response, AppError> {
+    let user_ns = state
+        .user_service
+        .resolve_write_user_ns(auth.access_token(), auth.secure_key(), auth.user_ns())
+        .await
+        .map_err(|_| AppError::BadRequest("NEED_LOGIN".to_string()))?;
+    let expected = expected_revision_from(&headers, req.expected_revision).ok_or_else(|| {
+        AppError::BadRequest(
+            "invalid_request: If-Match header or expectedRevision required".to_string(),
+        )
+    })?;
+    let meta = state
+        .book_service
+        .reorder_books(&user_ns, &req.book_urls, Some(expected))
+        .await?;
+    let revision = meta.revision;
+    Ok(ok_response_with_revision(
+        serde_json::to_value(meta).unwrap_or_default(),
+        revision,
+    ))
 }
 
 pub async fn get_shelf_book(
@@ -1638,13 +1900,15 @@ pub async fn get_shelf_book(
 pub async fn get_shelf_book_with_cache_info(
     State(state): State<AppState>,
     auth: AuthContext,
-) -> Result<Json<ApiResponse<Value>>, AppError> {
+) -> Result<Response, AppError> {
     let user_ns = state
         .user_service
         .resolve_read_user_ns(auth.access_token(), auth.secure_key(), auth.user_ns())
         .await
         .map_err(|_| AppError::BadRequest("NEED_LOGIN".to_string()))?;
-    let books = state.book_service.get_bookshelf(&user_ns).await?;
+    let shelf_meta = state.book_service.get_bookshelf_meta(&user_ns).await?;
+    let revision = shelf_meta.revision;
+    let books = shelf_meta.books;
     let mut result: Vec<Value> = Vec::with_capacity(books.len());
     let mut prefetch_books = Vec::new();
 
@@ -1750,9 +2014,10 @@ pub async fn get_shelf_book_with_cache_info(
         });
     }
 
-    Ok(Json(ApiResponse::ok(
+    Ok(ok_response_with_revision(
         serde_json::to_value(result).unwrap_or_default(),
-    )))
+        revision,
+    ))
 }
 
 pub async fn get_book_cover(

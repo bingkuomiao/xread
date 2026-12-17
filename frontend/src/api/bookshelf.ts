@@ -1,4 +1,4 @@
-import http from './http'
+import http, { ApiError } from './http'
 import type { Book, BookChapter, BookGroup } from '../types'
 import { appendAuthQueryParams } from '../utils/secureAccess'
 import { sanitizeBook, sanitizeBooks } from '../utils/cleanText'
@@ -7,24 +7,211 @@ import { pickBestMetadata, isPlaceholderAuthor } from '../utils/localBookMatch'
 import { isLocalBook } from '../utils/localBook'
 import { getCachedCover, setCachedCover } from '../utils/localCoverCache'
 
+/** 当前用户书架的结构版本号（来自响应头 X-Bookshelf-Revision 或 getBookshelf 响应体）。 */
+let shelfRevision: number | null = null
+
+export function getCachedShelfRevision(): number | null {
+  return shelfRevision
+}
+
+export function setCachedShelfRevision(revision: number | null) {
+  shelfRevision = revision
+}
+
+export interface BookshelfMeta {
+  revision: number
+  updatedAt: number
+  books: Book[]
+}
+
+interface HeaderCarrier {
+  headers?: unknown
+}
+
+function readHeader(res: unknown, name: string): string | null {
+  const headers = (res as HeaderCarrier | null)?.headers
+  if (!headers) return null
+  const h = headers as { get?: (key: string) => unknown } & Record<string, unknown>
+  const value =
+    typeof h.get === 'function'
+      ? h.get(name)
+      : h[name] ?? h[name.toLowerCase()]
+  return typeof value === 'string' && value ? value : null
+}
+
+function rememberRevisionFromResponse(res: unknown): number | null {
+  const raw = readHeader(res, 'x-bookshelf-revision')
+  if (!raw) return null
+  const n = Number(raw)
+  if (Number.isFinite(n)) {
+    shelfRevision = n
+    return n
+  }
+  return null
+}
+
+function revConfig(): { headers: { 'If-Match': string } } | undefined {
+  return shelfRevision != null ? { headers: { 'If-Match': String(shelfRevision) } } : undefined
+}
+
+async function ensureRevision(): Promise<number> {
+  if (shelfRevision != null) return shelfRevision
+  const meta = await getBookshelfWithMeta()
+  return meta.revision
+}
+
+export async function getBookshelfWithMeta(): Promise<BookshelfMeta> {
+  const r = await http.get<BookshelfMeta | Book[]>('/getBookshelf')
+  const data = r.data as unknown
+  if (Array.isArray(data)) {
+    // 兜底：万一拿到旧数组响应，按无版本处理
+    rememberRevisionFromResponse(r)
+    return { revision: shelfRevision ?? 0, updatedAt: 0, books: sanitizeBooks(data) }
+  }
+  const meta = data as Partial<BookshelfMeta>
+  const revision = typeof meta.revision === 'number' ? meta.revision : 0
+  shelfRevision = revision
+  return {
+    revision,
+    updatedAt: typeof meta.updatedAt === 'number' ? meta.updatedAt : 0,
+    books: sanitizeBooks(Array.isArray(meta.books) ? meta.books : []),
+  }
+}
+
 export function getBookshelf() {
-  return http.get<Book[]>('/getBookshelf').then((r) => sanitizeBooks(r.data))
+  return getBookshelfWithMeta().then((meta) => meta.books)
 }
 
 export function getBookshelfWithCacheInfo() {
-  return http.get<Book[]>('/getShelfBookWithCacheInfo').then((r) => sanitizeBooks(r.data))
+  return http.get<Book[]>('/getShelfBookWithCacheInfo').then((r) => {
+    rememberRevisionFromResponse(r)
+    return sanitizeBooks(r.data)
+  })
 }
 
 export function getShelfBook(url: string) {
-  return http.post<Book>('/getShelfBook', { url }).then((r) => sanitizeBook(r.data))
+  return http.post<Book>('/getShelfBook', { url }).then((r) => {
+    rememberRevisionFromResponse(r)
+    return sanitizeBook(r.data)
+  })
 }
 
 export function saveBook(book: Partial<Book>) {
-  return http.post<Book>('/saveBook', book).then((r) => sanitizeBook(r.data))
+  const cfg = revConfig()
+  const req = cfg ? http.post<Book>('/saveBook', book, cfg) : http.post<Book>('/saveBook', book)
+  return req.then((r) => {
+    rememberRevisionFromResponse(r)
+    return sanitizeBook(r.data)
+  })
 }
 
-export function saveBooks(books: Partial<Book>[]) {
-  return http.post<Book[]>('/saveBooks', books).then((r) => sanitizeBooks(r.data))
+/** 全量替换（条件写，必须带 revision；冲突 409 自动抛 ApiError，建议配合 withShelfConflictRetry）。 */
+export async function saveBooks(books: Partial<Book>[]) {
+  const expected = await ensureRevision()
+  const r = await http.post<Book[]>('/saveBooks', books, {
+    headers: { 'If-Match': String(expected) },
+  })
+  rememberRevisionFromResponse(r)
+  return sanitizeBooks(r.data)
+}
+
+export interface BookshelfBatchResult {
+  mode: string
+  revision: number
+  updatedAt: number
+  added: number
+  updated: number
+  removed: number
+  books: Book[]
+}
+
+async function batchBookshelf(
+  mode: 'upsert' | 'merge' | 'replace',
+  books: Partial<Book>[],
+): Promise<BookshelfBatchResult> {
+  const expected = await ensureRevision()
+  const r = await http.post<BookshelfBatchResult>(
+    '/bookshelf/books/batch',
+    { mode, books, expectedRevision: expected },
+    { headers: { 'If-Match': String(expected) } },
+  )
+  const data = r.data
+  if (typeof data?.revision === 'number') shelfRevision = data.revision
+  return {
+    mode: data?.mode ?? mode,
+    revision: data?.revision ?? expected + 1,
+    updatedAt: data?.updatedAt ?? 0,
+    added: data?.added ?? 0,
+    updated: data?.updated ?? 0,
+    removed: data?.removed ?? 0,
+    books: sanitizeBooks(Array.isArray(data?.books) ? data.books : []),
+  }
+}
+
+/** 批量新增/更新（不删除现有书，新书按传入顺序置顶）——替代前端批量加入书架的逐本 saveBook。 */
+export function upsertBooks(books: Partial<Book>[]) {
+  return batchBookshelf('upsert', books)
+}
+
+/** 备份合并恢复：按 bookUrl 合并，不删除当前独有书，进度走服务端 LWW。 */
+export function mergeBooks(books: Partial<Book>[]) {
+  return batchBookshelf('merge', books)
+}
+
+/** 备份覆盖恢复：原子全量替换书架（删除不在列表中的书并清理其缓存）。 */
+export function replaceBookshelf(books: Partial<Book>[]) {
+  return batchBookshelf('replace', books)
+}
+
+/** 书架排序：bookUrls 给出优先顺序，未列出的书保持原相对顺序排在后面。 */
+export async function saveBookshelfOrder(bookUrls: string[]): Promise<BookshelfMeta> {
+  const expected = await ensureRevision()
+  const r = await http.post<BookshelfMeta>(
+    '/bookshelf/order',
+    { bookUrls, expectedRevision: expected },
+    { headers: { 'If-Match': String(expected) } },
+  )
+  const data = r.data
+  if (typeof data?.revision === 'number') shelfRevision = data.revision
+  return {
+    revision: data?.revision ?? expected + 1,
+    updatedAt: data?.updatedAt ?? 0,
+    books: sanitizeBooks(Array.isArray(data?.books) ? data.books : []),
+  }
+}
+
+/** 409 版本冲突判定与自动重试：用服务端返回的最新书架更新缓存后重放操作。 */
+export function isShelfConflictError(error: unknown): error is ApiError {
+  return error instanceof ApiError && error.status === 409
+}
+
+export async function withShelfConflictRetry<T>(
+  op: () => Promise<T>,
+  onConflict?: (meta: BookshelfMeta) => void | Promise<void>,
+  maxRetries = 2,
+): Promise<T> {
+  let attempt = 0
+  for (;;) {
+    try {
+      return await op()
+    } catch (error) {
+      if (!isShelfConflictError(error) || attempt >= maxRetries) throw error
+      attempt += 1
+      const data = (error.data ?? {}) as Partial<BookshelfMeta>
+      let meta: BookshelfMeta
+      if (typeof data.revision === 'number') {
+        shelfRevision = data.revision
+        meta = {
+          revision: data.revision,
+          updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : 0,
+          books: sanitizeBooks(Array.isArray(data.books) ? data.books : []),
+        }
+      } else {
+        meta = await getBookshelfWithMeta()
+      }
+      if (onConflict) await onConflict(meta)
+    }
+  }
 }
 
 export interface LocalBookUploadMeta {
@@ -45,7 +232,10 @@ export function uploadTxtBook(file: File, meta?: LocalBookUploadMeta) {
   if (meta?.storedFileName) formData.append('storedFileName', meta.storedFileName)
   return http.post<Book>('/uploadTxtBook', formData, {
     headers: { 'Content-Type': 'multipart/form-data' },
-  }).then((r) => sanitizeBook(r.data))
+  }).then((r) => {
+    rememberRevisionFromResponse(r)
+    return sanitizeBook(r.data)
+  })
 }
 
 export function uploadEpubBook(file: File) {
@@ -53,7 +243,10 @@ export function uploadEpubBook(file: File) {
   formData.append('file', file)
   return http.post<Book>('/uploadEpubBook', formData, {
     headers: { 'Content-Type': 'multipart/form-data' },
-  }).then((r) => sanitizeBook(r.data))
+  }).then((r) => {
+    rememberRevisionFromResponse(r)
+    return sanitizeBook(r.data)
+  })
 }
 
 /** 读取本地 TXT 书的原始上传文件全文（原样，不切片不改写），用于原样导出。 */
@@ -261,12 +454,59 @@ export function getBookContent(params: {
   return http.post<string>('/getBookContent', params).then((r) => r.data)
 }
 
-export function saveBookProgress(params: {
+export interface BookProgressPayload {
   bookUrl: string
   index: number
   position?: number
-}) {
-  return http.post<string>('/saveBookProgress', params).then((r) => r.data)
+  /** 进度事件发生时间（Unix 毫秒）：重试/延迟发送必须沿用事件时间，不能用发送时刻 */
+  clientUpdatedAt?: number
+  clientId?: string
+  source?: string
+}
+
+export interface BookProgressState {
+  durChapterIndex?: number
+  durChapterPos?: number
+  durChapterTime?: number
+  durChapterTitle?: string
+  progressClientId?: string
+}
+
+export interface BookProgressResult {
+  accepted: boolean
+  reason: string
+  bookUrl: string
+  revision: number
+  progress: BookProgressState
+}
+
+export function saveBookProgress(params: BookProgressPayload) {
+  return http.post<BookProgressResult>('/saveBookProgress', params).then((r) => {
+    rememberRevisionFromResponse(r)
+    if (typeof r.data?.revision === 'number') shelfRevision = r.data.revision
+    return r.data
+  })
+}
+
+export interface BookProgressBatchItem {
+  bookUrl: string
+  index: number
+  position?: number
+  clientUpdatedAt?: number
+  clientId?: string
+}
+
+export function saveBookProgressBatch(items: BookProgressBatchItem[], clientId?: string) {
+  return http
+    .post<{ revision: number; results: BookProgressResult[] }>(
+      '/bookshelf/progress/batch',
+      { items, clientId },
+    )
+    .then((r) => {
+      rememberRevisionFromResponse(r)
+      if (typeof r.data?.revision === 'number') shelfRevision = r.data.revision
+      return r.data
+    })
 }
 
 export function deleteBookCache(bookUrl: string) {

@@ -3,6 +3,7 @@ pub mod ai_model;
 pub mod ai_proxy;
 pub mod book;
 pub mod book_chapter;
+pub mod bookshelf;
 pub mod book_group;
 pub mod book_source;
 pub mod bookmark;

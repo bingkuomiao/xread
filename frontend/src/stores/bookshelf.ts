@@ -8,9 +8,11 @@ import {
   saveBookGroupId as apiSaveBookGroupId,
   saveBookGroup as apiSaveBookGroup,
   deleteBookGroup as apiDeleteBookGroup,
-  saveBook as apiSaveBook,
-  saveBooks as apiSaveBooks,
+  upsertBooks as apiUpsertBooks,
+  saveBookshelfOrder as apiSaveBookshelfOrder,
+  withShelfConflictRetry,
   enrichLocalBookMeta,
+  type BookshelfMeta,
 } from '../api/bookshelf'
 import type { Book, BookGroup, SearchBook } from '../types'
 import { deleteBrowserBookCache, listBrowserCacheSummary } from '../utils/browserCache'
@@ -129,6 +131,25 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
   async function clearAllRecentBooks() {
     clearRecentReadBooks()
     await refreshRecentBooks()
+  }
+
+  /** 用服务端权威书架覆盖本地列表，保留浏览器章节缓存计数等本地派生字段。 */
+  function applyServerBooks(list: Book[]) {
+    const prevCache = new Map(
+      books.value.map((book) => [book.bookUrl, book.browserCachedChapterCount] as const),
+    )
+    const next = list.map((book) => ({
+      ...book,
+      browserCachedChapterCount: isLocalBook(book)
+        ? 0
+        : prevCache.get(book.bookUrl) ?? book.browserCachedChapterCount ?? 0,
+    }))
+    books.value = next
+    saveShelfSnapshot(next)
+  }
+
+  function applyShelfMeta(meta: BookshelfMeta) {
+    if (Array.isArray(meta.books)) applyServerBooks(meta.books)
   }
 
   /** 真正执行一次书架拉取并写库；被 fetchBooks/refreshBooks 共享去重 */
@@ -422,7 +443,11 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
     books.value = next
     sorting.value = true
     try {
-      await apiSaveBooks(next)
+      const meta = await withShelfConflictRetry(
+        () => apiSaveBookshelfOrder(next.map((book) => book.bookUrl)),
+        (latest) => applyShelfMeta(latest),
+      )
+      if (Array.isArray(meta.books) && meta.books.length) applyServerBooks(meta.books)
     } catch (error) {
       books.value = snapshot
       throw error
@@ -447,7 +472,11 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
     books.value = next
     sorting.value = true
     try {
-      await apiSaveBooks(next)
+      const meta = await withShelfConflictRetry(
+        () => apiSaveBookshelfOrder([bookUrl]),
+        (latest) => applyShelfMeta(latest),
+      )
+      if (Array.isArray(meta.books) && meta.books.length) applyServerBooks(meta.books)
     } catch (error) {
       books.value = snapshot
       throw error
@@ -503,33 +532,15 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
     const batch = pendingAdds.splice(0)
     if (!batch.length) return
     try {
-      // 阶段1：并行保存（补全详情 + 落盘）。服务端竞态无妨，最终以第 4 步全量写回为准。
-      const savedResults = await Promise.all(
-        batch.map(({ input }) => apiSaveBook(input).catch(() => null))
+      // 一次原子批量 upsert：服务端在同一用户锁内完成新增/置顶，返回写入后的完整书架。
+      // 不再使用「并行 saveBook + 全量 saveBooks 写回」的组合（那会在多端并发时互相覆盖）。
+      const result = await withShelfConflictRetry(
+        // 逆序提交：服务端把传入的新书按输入顺序整体置顶，逆序后「最后加入的排最前」
+        () => apiUpsertBooks(batch.map(({ input }) => input).reverse()),
+        (meta) => applyShelfMeta(meta),
       )
-      // 阶段2：一次拉取权威书架（其它设备的书不丢）
-      await fetchBooks()
-      // 阶段3：用补全后的完整书目覆盖/插入并置顶（后加入的排最前）
-      const next = books.value.slice()
-      for (const saved of savedResults) {
-        if (!saved?.bookUrl) continue
-        const idx = next.findIndex((b) => sameAddKey(b, saved))
-        if (idx >= 0) next.splice(idx, 1)
-        next.unshift(saved as Book)
-      }
-      // 按 bookUrl+origin 去重，避免重复加入产生重复条目
-      const seen = new Set<string>()
-      const deduped = next.filter((b) => {
-        const key = `${b.origin || ''}||${b.bookUrl}`
-        if (seen.has(key)) return false
-        seen.add(key)
-        return true
-      })
-      books.value = deduped
-      saveShelfSnapshot(deduped)
-      // 阶段4：单次全量写回，修正服务端竞态，保证所有书都在、置顶顺序跨设备一致
-      await apiSaveBooks(deduped)
-      void refreshRecentBooks()
+      applyServerBooks(result.books)
+      await refreshRecentBooks()
       batch.forEach((x) => x.resolve())
     } catch (error) {
       // 失败时回滚乐观更新到服务端权威状态，再拒绝各调用方

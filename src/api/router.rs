@@ -135,6 +135,18 @@ pub fn build_router(state: AppState) -> Router {
             post(handlers::save_book_progress),
         )
         .route(
+            "/reader3/bookshelf/progress/batch",
+            post(handlers::save_book_progress_batch),
+        )
+        .route(
+            "/reader3/bookshelf/books/batch",
+            post(handlers::bookshelf_batch),
+        )
+        .route(
+            "/reader3/bookshelf/order",
+            post(handlers::bookshelf_order),
+        )
+        .route(
             "/reader3/getBookInfo",
             get(handlers::get_book_info).post(handlers::get_book_info),
         )

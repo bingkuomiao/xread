@@ -18,6 +18,12 @@ pub enum AppError {
     Db(#[from] sqlx::Error),
     #[error("http error")]
     Http(#[from] reqwest::Error),
+    /// 书架结构写版本冲突：409，附带当前最新书架（revision/updatedAt/books）供前端合并重试。
+    #[error("conflict: {message}")]
+    Conflict {
+        message: String,
+        data: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -56,6 +62,10 @@ impl<T> ApiResponse<T> {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         println!("ERROR: {:?}", self);
+        if let AppError::Conflict { message, data } = self {
+            let body = Json(ApiResponse::<serde_json::Value>::err_with_data(message, data));
+            return (StatusCode::CONFLICT, body).into_response();
+        }
         let (status, message) = match &self {
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
@@ -68,6 +78,7 @@ impl IntoResponse for AppError {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal error".to_string(),
             ),
+            AppError::Conflict { .. } => unreachable!(),
         };
         let body = Json(ApiResponse::<serde_json::Value>::err(message));
         (status, body).into_response()

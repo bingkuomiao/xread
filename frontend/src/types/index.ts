@@ -20,6 +20,10 @@ export interface Book {
   durChapterIndex?: number
   durChapterPos?: number
   durChapterTime?: number
+  /** 单本书最近一次写入时间（Unix 毫秒，服务端维护） */
+  updatedAt?: number
+  /** 最近一次被接受的进度写入客户端标识 */
+  progressClientId?: string
   durChapterTitle?: string
   intro?: string
   latestChapterTitle?: string

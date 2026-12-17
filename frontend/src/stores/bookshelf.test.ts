@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useBookshelfStore } from './bookshelf'
-import { getBookshelfWithCacheInfo, saveBook, saveBooks } from '../api/bookshelf'
+import { getBookshelfWithCacheInfo, upsertBooks, saveBookshelfOrder } from '../api/bookshelf'
 import { listBrowserCacheSummary } from '../utils/browserCache'
 
 // 测试运行于 node 环境，提供最小 localStorage 内存实现供书架快照逻辑使用
@@ -24,7 +24,9 @@ vi.mock('../api/bookshelf', () => ({
   deleteBook: vi.fn(),
   deleteBooks: vi.fn(),
   saveBook: vi.fn(),
-  saveBooks: vi.fn(),
+  upsertBooks: vi.fn(),
+  saveBookshelfOrder: vi.fn(),
+  withShelfConflictRetry: vi.fn((op: () => Promise<unknown>) => op()),
   saveBookGroupId: vi.fn(),
   saveBookGroup: vi.fn(),
   deleteBookGroup: vi.fn(),
@@ -129,15 +131,21 @@ describe('bookshelf search state', () => {
     expect(store.searchSourceUrl).toBe('https://m.cuoceng.com')
   })
 
-  it('places the newly added book at the front of the shelf', async () => {
+  it('places the newly added book at the front of the shelf via atomic batch upsert', async () => {
     const existing = [
       { name: '旧书A', author: '甲', origin: 'src', bookUrl: 'https://b.example/a' },
       { name: '旧书B', author: '乙', origin: 'src', bookUrl: 'https://b.example/b' },
     ]
     const newBook = { name: '新书', author: '丙', origin: 'src', bookUrl: 'https://b.example/new' }
-    vi.mocked(saveBook).mockResolvedValue({ ...newBook } as never)
-    // 后端把新书 push 到末尾后返回
-    vi.mocked(getBookshelfWithCacheInfo).mockResolvedValue([...existing, newBook] as never)
+    vi.mocked(upsertBooks).mockResolvedValue({
+      mode: 'upsert',
+      revision: 2,
+      updatedAt: 1,
+      added: 1,
+      updated: 0,
+      removed: 0,
+      books: [newBook, ...existing],
+    } as never)
 
     const store = useBookshelfStore()
     await store.addToShelf(newBook)
@@ -147,38 +155,29 @@ describe('bookshelf search state', () => {
       'https://b.example/a',
       'https://b.example/b',
     ])
-    // 置顶后的顺序需写回服务端，保证跨设备一致
-    expect(saveBooks).toHaveBeenCalledWith(
-      expect.arrayContaining([expect.objectContaining({ bookUrl: 'https://b.example/new' })]),
-    )
+    // 新流程只调用一次原子批量 upsert，不再出现「saveBooks 全量写回」
+    expect(upsertBooks).toHaveBeenCalledTimes(1)
+    expect(upsertBooks).toHaveBeenCalledWith([newBook])
   })
 
-  it('batch-adds multiple books in parallel without losing any book', async () => {
+  it('batch-adds multiple books in one atomic upsert without losing any book', async () => {
     const existing = [{ name: '旧书', author: '甲', origin: 'src', bookUrl: 'https://b.example/old' }]
     const newBooks = Array.from({ length: 5 }, (_, i) => ({
       name: `新书${i}`, author: '丙', origin: 'src', bookUrl: `https://b.example/new${i}`,
     }))
-    // 并发闸门：5 本 saveBook 全部进入后才放行，若串行则永远等不到第 2 本进入
-    let entered = 0
-    let release!: () => void
-    const gate = new Promise<void>((resolve) => { release = resolve })
-    vi.mocked(saveBook).mockImplementation(async (b) => {
-      entered++
-      await gate
-      return { ...b } as never
-    })
-    vi.mocked(getBookshelfWithCacheInfo).mockResolvedValue([...existing, ...newBooks] as never)
+    // 服务端语义：新书按传入顺序整体置顶；前端逆序提交，使最后加入的排最前
+    vi.mocked(upsertBooks).mockImplementation(async (books) => ({
+      mode: 'upsert',
+      revision: 2,
+      updatedAt: 1,
+      added: (books as unknown[]).length,
+      updated: 0,
+      removed: 0,
+      books: [...(books as typeof newBooks), ...existing],
+    }) as never)
 
     const store = useBookshelfStore()
-    const pending = Promise.all(newBooks.map((b) => store.addToShelf(b)))
-    // 等微批窗口过去，若 5 个保存请求真的并行，entered 会到 5
-    const deadline = Date.now() + 2000
-    while (entered < 5 && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 5))
-    }
-    expect(entered).toBe(5)
-    release()
-    await pending
+    await Promise.all(newBooks.map((b) => store.addToShelf(b)))
 
     const urls = store.books.map((b) => b.bookUrl)
     // 5 本新书 + 1 本旧书，一本不少
@@ -186,8 +185,24 @@ describe('bookshelf search state', () => {
     newBooks.forEach((b) => expect(urls).toContain(b.bookUrl))
     // 最后加入的排最前
     expect(urls[0]).toBe('https://b.example/new4')
-    // saveBook 并行发出（5 次），全量写回只做 1 次（微批合并）
-    expect(saveBook).toHaveBeenCalledTimes(5)
-    expect(saveBooks).toHaveBeenCalledTimes(1)
+    // 只会发出一次原子批量请求，不再逐本 saveBook + 全量 saveBooks
+    expect(upsertBooks).toHaveBeenCalledTimes(1)
+    expect((vi.mocked(upsertBooks).mock.calls[0][0] as unknown[]).length).toBe(5)
+  })
+
+  it('reorderBooks uses conditional order endpoint instead of full saveBooks', async () => {
+    const a = { name: 'A', author: '', origin: 'src', bookUrl: 'https://b.example/a' }
+    const b = { name: 'B', author: '', origin: 'src', bookUrl: 'https://b.example/b' }
+    vi.mocked(getBookshelfWithCacheInfo).mockResolvedValue([a, b] as never)
+    vi.mocked(saveBookshelfOrder).mockResolvedValue({
+      revision: 3, updatedAt: 2, books: [b, a],
+    } as never)
+
+    const store = useBookshelfStore()
+    await store.fetchBooks()
+    await store.reorderBooks('https://b.example/b', 'https://b.example/a')
+
+    expect(saveBookshelfOrder).toHaveBeenCalledWith(['https://b.example/b', 'https://b.example/a'])
+    expect(store.books.map((x) => x.bookUrl)).toEqual(['https://b.example/b', 'https://b.example/a'])
   })
 })

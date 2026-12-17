@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 // 覆盖式恢复的关键约束：不能因为「备份里没有本地书」就把本地书条目连文件一起删掉。
 const m = vi.hoisted(() => ({
   getBookshelf: vi.fn(),
-  saveBooks: vi.fn(),
+  replaceBookshelf: vi.fn(),
   getBookGroups: vi.fn(),
   saveBookGroup: vi.fn(),
   deleteBookGroup: vi.fn(),
@@ -29,7 +29,8 @@ const m = vi.hoisted(() => ({
 
 vi.mock('../api/bookshelf', () => ({
   getBookshelf: m.getBookshelf,
-  saveBooks: m.saveBooks,
+  replaceBookshelf: m.replaceBookshelf,
+  withShelfConflictRetry: vi.fn((op: () => Promise<unknown>) => op()),
   getBookGroups: m.getBookGroups,
   saveBookGroup: m.saveBookGroup,
   deleteBookGroup: m.deleteBookGroup,
@@ -107,34 +108,33 @@ describe('restoreWebdavBackup 的删除范围', () => {
     m.getReplaceRules.mockResolvedValue([])
     m.getRssSources.mockResolvedValue([])
     m.getBookSources.mockResolvedValue([])
-    m.saveBooks.mockResolvedValue([])
+    m.replaceBookshelf.mockResolvedValue({ revision: 2, updatedAt: 1, books: [] })
     m.deleteBooks.mockResolvedValue(0)
     m.deleteAllBookSources.mockResolvedValue(undefined)
     m.restoreLocalBooksFromLocal.mockResolvedValue({ books: 1, covers: 1, skipped: 0 })
   })
 
-  it('轻量备份恢复时保留本地书，绝不调用 deleteBooks 删除它们', async () => {
+  it('轻量备份恢复时保留本地书，通过原子全量替换写回书架', async () => {
     m.getBookshelf.mockResolvedValue([
       netBook('网络书', 'https://a.com/1'),
       localBook('本地书', 'local-txt:0123456789abcdef0123456789abcdef'),
     ])
     await restoreWebdavBackup(payload([netBook('另一本', 'https://a.com/2')]))
 
-    const deleted = m.deleteBooks.mock.calls[0]?.[0] as Book[] | undefined
-    // 只删「备份里没有的非本地书」
-    expect(deleted?.map((b) => b.bookUrl)).toEqual(['https://a.com/1'])
-    expect(deleted?.some((b) => b.bookUrl.startsWith('local-'))).toBe(false)
-
-    // 本地书被保留并写回书架
-    const saved = m.saveBooks.mock.calls[0][0] as Book[]
+    // 不再先 deleteBooks 再 saveBooks 两步写；改为单次条件全量替换
+    expect(m.deleteBooks).not.toHaveBeenCalled()
+    const saved = m.replaceBookshelf.mock.calls[0][0] as Book[]
+    expect(saved.map((b) => b.bookUrl)).toContain('https://a.com/2')
     expect(saved.map((b) => b.bookUrl)).toContain('local-txt:0123456789abcdef0123456789abcdef')
+    // 备份里没有的非本地书在替换后自然被移除
+    expect(saved.map((b) => b.bookUrl)).not.toContain('https://a.com/1')
   })
 
-  it('备份里已存在的书不删除（避免先删后写丢章节缓存）', async () => {
+  it('备份里已存在的书保留，替换结果与备份一致', async () => {
     m.getBookshelf.mockResolvedValue([netBook('同一本', 'https://a.com/1')])
     await restoreWebdavBackup(payload([netBook('同一本', 'https://a.com/1')]))
     expect(m.deleteBooks).not.toHaveBeenCalled()
-    expect((m.saveBooks.mock.calls[0][0] as Book[]).map((b) => b.bookUrl)).toEqual(['https://a.com/1'])
+    expect((m.replaceBookshelf.mock.calls[0][0] as Book[]).map((b) => b.bookUrl)).toEqual(['https://a.com/1'])
   })
 
   it('备份生成时被跳过的本地书数量会回传给界面', async () => {
@@ -168,7 +168,7 @@ describe('restoreWebdavBackup 的删除范围', () => {
     m.restoreLocalBooksFromLocal.mockRejectedValueOnce(new Error('目录不存在'))
     const res = await restoreWebdavBackup(p, { restoreLocalDir: true })
     expect(res.localDir?.error).toContain('目录不存在')
-    expect(m.saveBooks).toHaveBeenCalled()
+    expect(m.replaceBookshelf).toHaveBeenCalled()
   })
 
   it('目录式全量备份跨位置（WebDAV）恢复：剔除无正文的本地书条目，避免写入打不开的坏书', async () => {
@@ -187,7 +187,7 @@ describe('restoreWebdavBackup 的删除范围', () => {
     const res = await restoreWebdavBackup(p)
     expect(m.restoreLocalBooksFromLocal).not.toHaveBeenCalled()
     // 备份里那条没有正文的本地书不能进书架；设备现有的本地书仍保留。
-    const saved = m.saveBooks.mock.calls[0][0] as Book[]
+    const saved = m.replaceBookshelf.mock.calls[0][0] as Book[]
     const urls = saved.map((b) => b.bookUrl)
     expect(urls).not.toContain(localUrl)
     expect(urls).toContain('https://a.com/2')
@@ -201,7 +201,7 @@ describe('restoreWebdavBackup 的删除范围', () => {
     // 内嵌式：无 localBooksDir，正文随 localBookData 写在 JSON 里。
     p.localBookData = [{ bookUrl: localUrl, files: [{ path: 'x.txt', content: 'eA==' }] } as any]
     const res = await restoreWebdavBackup(p)
-    const saved = m.saveBooks.mock.calls[0][0] as Book[]
+    const saved = m.replaceBookshelf.mock.calls[0][0] as Book[]
     expect(saved.map((b) => b.bookUrl)).toContain(localUrl)
     expect(res.strippedLocalBooks).toBe(0)
   })
@@ -225,7 +225,7 @@ describe('restoreWebdavBackup 的删除范围', () => {
     expect(res.strippedLocalBooks).toBe(0)
     expect(res.errors).toEqual([])
 
-    const saved = m.saveBooks.mock.calls[0][0] as Book[]
+    const saved = m.replaceBookshelf.mock.calls[0][0] as Book[]
     const urls = saved.map((b) => b.bookUrl)
     expect(urls).toContain('https://a.com/new') // 备份里的网络书写入
     expect(urls).not.toContain('https://a.com/old') // 备份里没有的网络书删除

@@ -1,15 +1,16 @@
 import { getBookmarks, deleteBookmarks, saveBookmarks } from '../api/bookmark'
 import {
   deleteBookGroup,
-  deleteBooks,
   exportCoverImages,
   exportLocalBooksData,
   getBookGroups,
   getBookshelf,
   importCoverImages,
   importLocalBooksData,
-  saveBooks,
+  mergeBooks,
+  replaceBookshelf,
   saveBookGroup,
+  withShelfConflictRetry,
   type CoverImageBackupData,
   type LocalBookBackupData,
 } from '../api/bookshelf'
@@ -622,9 +623,6 @@ export async function restoreWebdavBackup(
   const { books: restorableBooks, stripped: strippedLocalBooks } =
     stripLocalBooksWhenDirUnavailable(payload, options)
   const backupBookUrls = new Set(restorableBooks.map((book) => book.bookUrl))
-  const booksToDelete = currentBooks.filter(
-    (book) => !isLocalBook(book) && !backupBookUrls.has(book.bookUrl),
-  )
   // 备份里没有的本地书：恢复后继续留在书架上（磁盘文件仍在），避免「恢复即消失」。
   // 分组会被整批重建，若原分组不在备份里，把这类书落到「未分组」，否则会指向已不存在的分组。
   const restoredGroupIds = new Set(payload.bookshelf.groups.map((group) => group.groupId))
@@ -636,10 +634,6 @@ export async function restoreWebdavBackup(
     // 单项失败不阻断整场恢复：删不掉只是残留旧条目，比中断在半途（书架已清空）好得多。
     currentGroups.length
       ? Promise.all(currentGroups.map((group) => deleteBookGroup(group.groupId))).catch(() => undefined)
-      : Promise.resolve(),
-    booksToDelete.length
-      ? deleteBooks(booksToDelete.map((book) => ({ bookUrl: book.bookUrl, origin: book.origin })) as Book[])
-          .catch(() => undefined)
       : Promise.resolve(),
     currentBookmarks.length ? deleteBookmarks(currentBookmarks) : Promise.resolve(),
     currentReplaceRules.length ? deleteReplaceRules(currentReplaceRules) : Promise.resolve(),
@@ -661,10 +655,10 @@ export async function restoreWebdavBackup(
   for (const group of payload.bookshelf.groups) {
     await saveBookGroup(group)
   }
+  // 原子全量替换：服务端在一次用户锁内替换整个书架（不在列表中的书被移除并清理缓存），
+  // 带 If-Match 条件写；409 时用返回的最新 revision 重试一次。
   const booksAfterRestore = [...restorableBooks, ...preservedLocalBooks]
-  if (booksAfterRestore.length) {
-    await saveBooks(booksAfterRestore)
-  }
+  await withShelfConflictRetry(() => replaceBookshelf(booksAfterRestore))
   if (payload.bookmarks.length) {
     await saveBookmarks(payload.bookmarks)
   }
@@ -712,18 +706,26 @@ export async function mergeWebdavBackup(
     stripLocalBooksWhenDirUnavailable(payload, options)
   const merged = new Map<string, Book>()
   for (const b of currentBooks) merged.set(identityOf(b), b)
+  const booksToWrite: Book[] = []
   for (const b of restorableBooks) {
     const key = identityOf(b)
     const current = merged.get(key)
     if (!current) {
+      // 当前没有的新书：写入
       merged.set(key, b)
+      booksToWrite.push(b)
     } else if (progressOf(b) >= progressOf(current)) {
       // 备份进度更新（或相当）：用备份覆盖，但保留当前书独有的展示字段
-      merged.set(key, { ...current, ...b })
+      const nextBook = { ...current, ...b }
+      merged.set(key, nextBook)
+      booksToWrite.push(nextBook)
     }
     // 当前书进度更新：保留 current，不做任何写回
   }
-  await saveBooks([...merged.values()])
+  // 只写入需要新增/更新的书；后端按 bookUrl 合并（进度再做一次服务端 LWW），不删除当前独有书。
+  if (booksToWrite.length) {
+    await withShelfConflictRetry(() => mergeBooks(booksToWrite))
+  }
 
   // 其余数据类型：后端均为 upsert，直接写备份项即可，当前数据不删。
   if (payload.bookSources.length) await saveBookSources(payload.bookSources)

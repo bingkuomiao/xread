@@ -8,6 +8,7 @@ use crate::model::{
     book::Book,
     book_chapter::BookChapter,
     book_source::{BookSource, ExploreKind},
+    bookshelf::{BookshelfMeta, BookshelfStore, ShelfFile},
     search::SearchBook,
 };
 use crate::parser::js::{
@@ -22,11 +23,12 @@ use crate::util::text::{normalize_source_url, repair_encoded_url};
 use base64::Engine;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 use tokio::fs;
-use tokio::sync::RwLock;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tokio::time::{sleep, Duration, Instant};
 
 /// State for background chapter fetching
@@ -68,6 +70,9 @@ pub struct BookService {
     /// 打开书籍时 load_chapter_list_cache 命中后免于 read_to_string + serde 反序列化整个目录；
     /// 目录缓存文件被覆盖/追加/删除时通过元数据变化或显式失效保持同步。
     chapter_list_cache: Arc<RwLock<HashMap<String, CachedChapterList>>>,
+    /// 按用户的书架写锁：同一 users_ns 内的书架读改写串行化，不同用户互不阻塞。
+    /// 用 std::sync::Mutex 仅保护取 Arc 的瞬时操作（不跨 await），实际互斥由 tokio Mutex 完成。
+    shelf_locks: Arc<std::sync::Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
 }
 
 #[derive(Clone, Default)]
@@ -84,6 +89,84 @@ struct CachedChapterList {
     len: u64,
     chapters: Arc<Vec<BookChapter>>,
 }
+
+/// 书架批量写入模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchBooksMode {
+    /// 只新增或更新传入书籍，不删除现有书（新书按传入顺序置顶）。
+    Upsert,
+    /// 按 bookUrl 合并，不删除远端独有书；与 Upsert 的合并规则一致（进度 LWW）。
+    Merge,
+    /// 全量替换为传入书籍（删除不在列表中的书，并清理其关联缓存）。
+    Replace,
+}
+
+impl BatchBooksMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BatchBooksMode::Upsert => "upsert",
+            BatchBooksMode::Merge => "merge",
+            BatchBooksMode::Replace => "replace",
+        }
+    }
+}
+
+/// 批量写入结果（附带写入后的完整书架，前端可直接同步本地列表）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchBooksOutcome {
+    pub mode: String,
+    pub revision: u64,
+    pub updated_at: i64,
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+    pub books: Vec<Book>,
+}
+
+/// 进度写入输入。
+#[derive(Debug, Clone, Default)]
+pub struct ProgressUpdate {
+    pub index: i32,
+    pub position: Option<i32>,
+    pub chapter_title: Option<String>,
+    pub total_chapter_num: Option<i32>,
+    pub latest_chapter_title: Option<String>,
+    pub client_updated_at: Option<i64>,
+    pub client_id: Option<String>,
+}
+
+/// 单本书当前进度快照（响应体）。
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressPayload {
+    pub dur_chapter_index: Option<i32>,
+    pub dur_chapter_pos: Option<i32>,
+    pub dur_chapter_time: Option<i64>,
+    pub dur_chapter_title: Option<String>,
+    pub progress_client_id: Option<String>,
+}
+
+/// 进度写入结果：accepted=false + reason=stale_progress 表示旧进度被忽略（HTTP 仍为 200）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressOutcome {
+    pub accepted: bool,
+    pub reason: String,
+    pub book_url: String,
+    pub revision: u64,
+    pub progress: ProgressPayload,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressBatchOutcome {
+    pub revision: u64,
+    pub results: Vec<ProgressOutcome>,
+}
+
+/// 客户端时间戳允许超过服务端当前时间的最大偏差（防设备时钟异常导致永远胜出）。
+const PROGRESS_MAX_FUTURE_SKEW_MS: i64 = 5 * 60_000;
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,7 +199,18 @@ impl BookService {
             source_cookies: Arc::new(RwLock::new(initial_cookies)),
             rate_states: Arc::new(RwLock::new(HashMap::new())),
             chapter_list_cache: Arc::new(RwLock::new(HashMap::new())),
+            shelf_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    fn shelf_lock(&self, user_ns: &str) -> Arc<AsyncMutex<()>> {
+        let mut map = self
+            .shelf_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.entry(user_ns.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
     }
 
     pub fn http_client(&self) -> &reqwest::Client {
@@ -1024,8 +1118,17 @@ impl BookService {
         path.exists()
     }
 
+    pub async fn get_bookshelf_meta(&self, user_ns: &str) -> Result<BookshelfMeta, AppError> {
+        let shelf = self.read_shelf_unlocked(user_ns).await?;
+        Ok(shelf.to_meta())
+    }
+
     pub async fn get_bookshelf(&self, user_ns: &str) -> Result<Vec<Book>, AppError> {
-        self.read_bookshelf(user_ns).await
+        Ok(self.read_shelf_unlocked(user_ns).await?.books)
+    }
+
+    pub async fn get_bookshelf_revision(&self, user_ns: &str) -> Result<u64, AppError> {
+        Ok(self.read_shelf_unlocked(user_ns).await?.revision)
     }
 
     pub async fn get_shelf_book(
@@ -1101,85 +1204,238 @@ impl BookService {
     pub async fn save_book(&self, user_ns: &str, mut book: Book) -> Result<Book, AppError> {
         sanitize_book_urls(&mut book);
         sanitize_book_display(&mut book);
-        if book.origin.trim().is_empty() {
-            return Err(AppError::BadRequest("missing origin".to_string()));
-        }
-        if book.book_url.trim().is_empty() {
-            return Err(AppError::BadRequest("bookUrl required".to_string()));
-        }
+        normalize_book_times(&mut book);
+        validate_book_for_save(&book)?;
 
-        let mut list = self.read_bookshelf(user_ns).await?;
-        let mut exist_idx: Option<usize> = None;
-        for (i, b) in list.iter().enumerate() {
-            if books_match_for_save(b, &book) {
-                exist_idx = Some(i);
-                break;
-            }
-        }
+        let shelf_lock = self.shelf_lock(user_ns);
+        let _guard = shelf_lock.lock().await;
+        let mut shelf = self.read_shelf_unlocked(user_ns).await?;
+        let now = crate::util::time::now_ms();
+        let exist_idx = shelf
+            .books
+            .iter()
+            .position(|b| books_match_for_save(b, &book));
 
         if let Some(i) = exist_idx {
-            let exist = list[i].clone();
-            if book.dur_chapter_index.is_none() {
-                book.dur_chapter_index = exist.dur_chapter_index;
-            }
-            if book.dur_chapter_title.is_none() {
-                book.dur_chapter_title = exist.dur_chapter_title;
-            }
-            if book.dur_chapter_time.is_none() {
-                book.dur_chapter_time = exist.dur_chapter_time;
-            }
-            if book.dur_chapter_pos.is_none() {
-                book.dur_chapter_pos = exist.dur_chapter_pos;
-            }
-            if book.total_chapter_num.is_none() {
-                book.total_chapter_num = exist.total_chapter_num;
-            }
-            if book.last_check_time.is_none() {
-                book.last_check_time = exist.last_check_time;
-            }
-            if book.group.is_none() {
-                book.group = exist.group;
-            }
-            list[i] = book.clone();
+            let exist = shelf.books[i].clone();
+            merge_book_on_save(&exist, &mut book);
+            book.updated_at = Some(now);
+            shelf.books[i] = book.clone();
         } else {
-            // 新书置顶：与前端「新加入的书排最前」语义对齐，使所有前端走单本保存时行为一致，
-            // 不依赖前端全量覆盖（saveBooks）来修正顺序。
-            list.insert(0, book.clone());
+            // 新书置顶：与前端「新加入的书排最前」语义对齐，使所有前端走单本保存时行为一致。
+            book.updated_at = Some(now);
+            shelf.books.insert(0, book.clone());
         }
 
-        self.write_bookshelf(user_ns, &list).await?;
+        self.write_shelf_unlocked(user_ns, &mut shelf, true).await?;
         Ok(book)
     }
 
-    pub async fn save_books(&self, user_ns: &str, books: Vec<Book>) -> Result<Vec<Book>, AppError> {
+    /// 换源：把旧书（按 old_book_url 定位）原位替换为新书，一次加锁完成，不产生中间态。
+    pub async fn replace_book(
+        &self,
+        user_ns: &str,
+        old_book_url: &str,
+        mut updated: Book,
+    ) -> Result<Book, AppError> {
+        sanitize_book_urls(&mut updated);
+        sanitize_book_display(&mut updated);
+        normalize_book_times(&mut updated);
+        validate_book_for_save(&updated)?;
+
+        let shelf_lock = self.shelf_lock(user_ns);
+        let _guard = shelf_lock.lock().await;
+        let mut shelf = self.read_shelf_unlocked(user_ns).await?;
+        let now = crate::util::time::now_ms();
+        if let Some(idx) = shelf
+            .books
+            .iter()
+            .position(|b| b.book_url == old_book_url)
+        {
+            let old = shelf.books[idx].clone();
+            merge_book_on_save(&old, &mut updated);
+            updated.updated_at = Some(now);
+            shelf.books[idx] = updated.clone();
+        } else {
+            updated.updated_at = Some(now);
+            shelf.books.insert(0, updated.clone());
+        }
+        self.write_shelf_unlocked(user_ns, &mut shelf, true).await?;
+        Ok(updated)
+    }
+
+    /// 全量替换（保留旧 saveBooks 语义），必须携带期望 revision；不匹配返回 409 冲突（data 为最新书架）。
+    pub async fn save_books_expected(
+        &self,
+        user_ns: &str,
+        books: Vec<Book>,
+        expected_revision: u64,
+    ) -> Result<(Vec<Book>, u64), AppError> {
         let mut normalized = Vec::with_capacity(books.len());
         for mut book in books {
             sanitize_book_urls(&mut book);
             sanitize_book_display(&mut book);
-            if book.origin.trim().is_empty() {
-                return Err(AppError::BadRequest("missing origin".to_string()));
-            }
-            if book.book_url.trim().is_empty() {
-                return Err(AppError::BadRequest("bookUrl required".to_string()));
-            }
+            normalize_book_times(&mut book);
+            validate_book_for_save(&book)?;
             normalized.push(book);
         }
-        self.write_bookshelf(user_ns, &normalized).await?;
-        Ok(normalized)
+        let shelf_lock = self.shelf_lock(user_ns);
+        let _guard = shelf_lock.lock().await;
+        let mut shelf = self.read_shelf_unlocked(user_ns).await?;
+        if shelf.revision != expected_revision {
+            return Err(conflict_err(&shelf));
+        }
+        let now = crate::util::time::now_ms();
+        for book in &mut normalized {
+            book.updated_at = Some(now);
+        }
+        shelf.books = normalized.clone();
+        self.write_shelf_unlocked(user_ns, &mut shelf, true).await?;
+        Ok((normalized, shelf.revision))
+    }
+
+    /// 书架批量写入：upsert / merge（不删除现有书，按 bookUrl 合并且进度走 LWW）/ replace（全量替换）。
+    pub async fn batch_save_books(
+        &self,
+        user_ns: &str,
+        mode: BatchBooksMode,
+        books: Vec<Book>,
+        expected_revision: Option<u64>,
+    ) -> Result<BatchBooksOutcome, AppError> {
+        let mut normalized = Vec::with_capacity(books.len());
+        for mut book in books {
+            sanitize_book_urls(&mut book);
+            sanitize_book_display(&mut book);
+            normalize_book_times(&mut book);
+            validate_book_for_save(&book)?;
+            normalized.push(book);
+        }
+        let shelf_lock = self.shelf_lock(user_ns);
+        let guard = shelf_lock.lock().await;
+        let mut shelf = self.read_shelf_unlocked(user_ns).await?;
+        if let Some(expected) = expected_revision {
+            if shelf.revision != expected {
+                return Err(conflict_err(&shelf));
+            }
+        }
+        let now = crate::util::time::now_ms();
+        let mut removed_books: Vec<Book> = Vec::new();
+        let (added, updated) = match mode {
+            BatchBooksMode::Replace => {
+                let new_keys: HashSet<String> = normalized
+                    .iter()
+                    .map(|b| format!("{}::{}", b.book_url, b.origin))
+                    .collect();
+                removed_books = shelf
+                    .books
+                    .iter()
+                    .filter(|b| !new_keys.contains(&format!("{}::{}", b.book_url, b.origin)))
+                    .cloned()
+                    .collect();
+                let count = normalized.len();
+                for book in &mut normalized {
+                    book.updated_at = Some(now);
+                }
+                shelf.books = normalized.clone();
+                (count, 0usize)
+            }
+            BatchBooksMode::Upsert | BatchBooksMode::Merge => {
+                let mut added = 0usize;
+                let mut updated = 0usize;
+                let mut new_books: Vec<Book> = Vec::new();
+                for mut incoming in normalized {
+                    if let Some(i) = shelf
+                        .books
+                        .iter()
+                        .position(|b| books_match_for_save(b, &incoming))
+                    {
+                        let exist = shelf.books[i].clone();
+                        merge_book_on_save(&exist, &mut incoming);
+                        incoming.updated_at = Some(now);
+                        shelf.books[i] = incoming;
+                        updated += 1;
+                    } else if let Some(pos) =
+                        new_books.iter().position(|b| books_match_for_save(b, &incoming))
+                    {
+                        let exist = new_books[pos].clone();
+                        merge_book_on_save(&exist, &mut incoming);
+                        incoming.updated_at = Some(now);
+                        new_books[pos] = incoming;
+                        updated += 1;
+                    } else {
+                        incoming.updated_at = Some(now);
+                        new_books.push(incoming);
+                        added += 1;
+                    }
+                }
+                if !new_books.is_empty() {
+                    let mut combined = new_books;
+                    combined.extend(std::mem::take(&mut shelf.books));
+                    shelf.books = combined;
+                }
+                (added, updated)
+            }
+        };
+        self.write_shelf_unlocked(user_ns, &mut shelf, true).await?;
+        drop(guard);
+        for removed_book in &removed_books {
+            let _ = self.clear_book_related_cache(user_ns, removed_book).await;
+        }
+        Ok(BatchBooksOutcome {
+            mode: mode.as_str().to_string(),
+            revision: shelf.revision,
+            updated_at: shelf.updated_at,
+            added,
+            updated,
+            removed: removed_books.len(),
+            books: shelf.books.clone(),
+        })
+    }
+
+    /// 书架排序：book_urls 给出优先顺序，未列出的书保持原相对顺序排在后面。
+    pub async fn reorder_books(
+        &self,
+        user_ns: &str,
+        book_urls: &[String],
+        expected_revision: Option<u64>,
+    ) -> Result<BookshelfMeta, AppError> {
+        let shelf_lock = self.shelf_lock(user_ns);
+        let _guard = shelf_lock.lock().await;
+        let mut shelf = self.read_shelf_unlocked(user_ns).await?;
+        if let Some(expected) = expected_revision {
+            if shelf.revision != expected {
+                return Err(conflict_err(&shelf));
+            }
+        }
+        let mut remaining = std::mem::take(&mut shelf.books);
+        let mut ordered: Vec<Book> = Vec::with_capacity(remaining.len());
+        for url in book_urls {
+            if let Some(pos) = remaining.iter().position(|b| &b.book_url == url) {
+                ordered.push(remaining.remove(pos));
+            }
+        }
+        ordered.extend(remaining);
+        shelf.books = ordered;
+        self.write_shelf_unlocked(user_ns, &mut shelf, true).await?;
+        Ok(shelf.to_meta())
     }
 
     pub async fn delete_book(&self, user_ns: &str, book: &Book) -> Result<bool, AppError> {
-        let mut list = self.read_bookshelf(user_ns).await?;
-        let orig_len = list.len();
-        let removed: Vec<Book> = list
+        let shelf_lock = self.shelf_lock(user_ns);
+        let guard = shelf_lock.lock().await;
+        let mut shelf = self.read_shelf_unlocked(user_ns).await?;
+        let orig_len = shelf.books.len();
+        let removed: Vec<Book> = shelf
+            .books
             .iter()
             .filter(|b| books_match_for_delete(b, book))
             .cloned()
             .collect();
-        list.retain(|b| !books_match_for_delete(b, book));
-        let deleted = list.len() != orig_len;
+        shelf.books.retain(|b| !books_match_for_delete(b, book));
+        let deleted = shelf.books.len() != orig_len;
         if deleted {
-            self.write_bookshelf(user_ns, &list).await?;
+            self.write_shelf_unlocked(user_ns, &mut shelf, true).await?;
+            drop(guard);
             for removed_book in &removed {
                 let _ = self.clear_book_related_cache(user_ns, removed_book).await;
             }
@@ -1188,29 +1444,115 @@ impl BookService {
     }
 
     pub async fn delete_books(&self, user_ns: &str, books: Vec<Book>) -> Result<usize, AppError> {
-        let mut list = self.read_bookshelf(user_ns).await?;
+        let shelf_lock = self.shelf_lock(user_ns);
+        let guard = shelf_lock.lock().await;
+        let mut shelf = self.read_shelf_unlocked(user_ns).await?;
         let mut deleted = 0usize;
         let mut removed_books: Vec<Book> = Vec::new();
         for book in books {
-            let matched: Vec<Book> = list
+            let matched: Vec<Book> = shelf
+                .books
                 .iter()
                 .filter(|b| books_match_for_delete(b, &book))
                 .cloned()
                 .collect();
             removed_books.extend(matched);
-            let before = list.len();
-            list.retain(|b| !books_match_for_delete(b, &book));
-            if list.len() != before {
+            let before = shelf.books.len();
+            shelf.books.retain(|b| !books_match_for_delete(b, &book));
+            if shelf.books.len() != before {
                 deleted += 1;
             }
         }
         if deleted > 0 {
-            self.write_bookshelf(user_ns, &list).await?;
+            self.write_shelf_unlocked(user_ns, &mut shelf, true).await?;
+            drop(guard);
             for removed_book in &removed_books {
                 let _ = self.clear_book_related_cache(user_ns, removed_book).await;
             }
         }
         Ok(deleted)
+    }
+
+    /// 应用单本书阅读进度：字段级 LWW（按客户端事件时间比较），不递增 revision、不产生 409。
+    pub async fn apply_progress(
+        &self,
+        user_ns: &str,
+        book_url: &str,
+        update: ProgressUpdate,
+    ) -> Result<ProgressOutcome, AppError> {
+        let shelf_lock = self.shelf_lock(user_ns);
+        let _guard = shelf_lock.lock().await;
+        let mut shelf = self.read_shelf_unlocked(user_ns).await?;
+        let idx = shelf
+            .books
+            .iter()
+            .position(|b| b.book_url == book_url)
+            .ok_or_else(|| AppError::BadRequest("书籍未加入书架".to_string()))?;
+        let now = crate::util::time::now_ms();
+        let (accepted, reason) = apply_progress_lww(&mut shelf.books[idx], &update, now);
+        if accepted {
+            self.write_shelf_unlocked(user_ns, &mut shelf, false).await?;
+        }
+        let book = &shelf.books[idx];
+        Ok(ProgressOutcome {
+            accepted,
+            reason: reason.to_string(),
+            book_url: book_url.to_string(),
+            revision: shelf.revision,
+            progress: progress_payload(book),
+        })
+    }
+
+    /// 批量应用进度：同一把用户锁内逐项 LWW 判定，全部处理完只落盘一次。
+    pub async fn apply_progress_batch(
+        &self,
+        user_ns: &str,
+        default_client_id: Option<String>,
+        items: Vec<(String, ProgressUpdate)>,
+    ) -> Result<ProgressBatchOutcome, AppError> {
+        let shelf_lock = self.shelf_lock(user_ns);
+        let _guard = shelf_lock.lock().await;
+        let mut shelf = self.read_shelf_unlocked(user_ns).await?;
+        let now = crate::util::time::now_ms();
+        let mut any_accepted = false;
+        let mut results: Vec<ProgressOutcome> = Vec::with_capacity(items.len());
+        for (book_url, mut update) in items {
+            if update.client_id.is_none() {
+                update.client_id = default_client_id.clone();
+            }
+            let Some(idx) = shelf.books.iter().position(|b| b.book_url == book_url) else {
+                results.push(ProgressOutcome {
+                    accepted: false,
+                    reason: "book_not_found".to_string(),
+                    book_url,
+                    revision: shelf.revision,
+                    progress: ProgressPayload::default(),
+                });
+                continue;
+            };
+            let (accepted, reason) = apply_progress_lww(&mut shelf.books[idx], &update, now);
+            if accepted {
+                any_accepted = true;
+            }
+            let book = &shelf.books[idx];
+            results.push(ProgressOutcome {
+                accepted,
+                reason: reason.to_string(),
+                book_url,
+                revision: shelf.revision,
+                progress: progress_payload(book),
+            });
+        }
+        if any_accepted {
+            self.write_shelf_unlocked(user_ns, &mut shelf, false).await?;
+        }
+        for item in &mut results {
+            item.revision = shelf.revision;
+        }
+        Ok(ProgressBatchOutcome {
+            revision: shelf.revision,
+            results,
+        })
     }
 
     pub async fn cached_chapter_count(
@@ -1548,16 +1890,28 @@ impl BookService {
             .join("bookshelf.json")
     }
 
-    async fn read_bookshelf(&self, user_ns: &str) -> Result<Vec<Book>, AppError> {
+    /// 只读快照（不持锁；写入端用原子 rename 替换，读到的永远是完整文件）。
+    async fn read_shelf_unlocked(&self, user_ns: &str) -> Result<BookshelfStore, AppError> {
         let path = self.bookshelf_path(user_ns);
         if !path.exists() {
-            return Ok(Vec::new());
+            return Ok(BookshelfStore::empty());
         }
         let data = fs::read_to_string(&path)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
-        let mut list: Vec<Book> = match serde_json::from_str(&data) {
-            Ok(list) => list,
+        let mut shelf = match serde_json::from_str::<ShelfFile>(&data) {
+            Ok(ShelfFile::V2(shelf)) => shelf,
+            Ok(ShelfFile::V1(books)) => {
+                // 旧格式（裸数组）：内存中包装为 v2，revision 初始为 1；首次写回时自动升级，
+                // 并在升级前保留一份 bookshelf.json.bak 备份（仅一次）。
+                self.backup_legacy_shelf_once(&path).await;
+                BookshelfStore {
+                    version: 2,
+                    revision: 1,
+                    updated_at: crate::util::time::now_ms(),
+                    books,
+                }
+            }
             Err(primary_err) => {
                 let recovered = recover_bookshelf_entries(&data)
                     .ok_or_else(|| AppError::BadRequest(primary_err.to_string()))?;
@@ -1567,31 +1921,52 @@ impl BookService {
                     path.display(),
                     recovered.len()
                 );
-                self.write_bookshelf(user_ns, &recovered).await?;
-                recovered
+                BookshelfStore {
+                    version: 2,
+                    revision: 1,
+                    updated_at: crate::util::time::now_ms(),
+                    books: recovered,
+                }
             }
         };
-        for book in &mut list {
+        if shelf.version == 0 {
+            shelf.version = 2;
+        }
+        for book in &mut shelf.books {
             sanitize_book_urls(book);
             // 读取兜底清洗：兼容历史已存脏数据（写入清洗上线前已入库的书）。
             // 清洗幂等，前端再清一次无副作用。
             sanitize_book_display(book);
+            normalize_book_times(book);
         }
-        Ok(list)
+        Ok(shelf)
     }
 
-    async fn write_bookshelf(&self, user_ns: &str, list: &Vec<Book>) -> Result<(), AppError> {
-        let path = self.bookshelf_path(user_ns);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .await
-                .map_err(|e| AppError::Internal(e.into()))?;
+    async fn read_bookshelf(&self, user_ns: &str) -> Result<Vec<Book>, AppError> {
+        Ok(self.read_shelf_unlocked(user_ns).await?.books)
+    }
+
+    async fn backup_legacy_shelf_once(&self, path: &Path) {
+        let bak = path.with_extension("json.bak");
+        if !bak.exists() {
+            let _ = fs::copy(path, &bak).await;
         }
-        let data = serde_json::to_string(list).map_err(|e| AppError::BadRequest(e.to_string()))?;
-        fs::write(&path, data)
-            .await
-            .map_err(|e| AppError::Internal(e.into()))?;
-        Ok(())
+    }
+
+    /// 原子写回：临时文件 + flush + sync_all + rename 覆盖；`bump_revision` 仅结构写入传 true。
+    async fn write_shelf_unlocked(
+        &self,
+        user_ns: &str,
+        shelf: &mut BookshelfStore,
+        bump_revision: bool,
+    ) -> Result<(), AppError> {
+        shelf.version = 2;
+        if bump_revision {
+            shelf.revision = shelf.revision.saturating_add(1);
+        }
+        shelf.updated_at = crate::util::time::now_ms();
+        let path = self.bookshelf_path(user_ns);
+        atomic_write_json(&path, shelf).await
     }
 
     // Chapter list cache methods
@@ -2116,6 +2491,170 @@ fn sanitize_book_display(book: &mut Book) {
     }
 }
 
+fn validate_book_for_save(book: &Book) -> Result<(), AppError> {
+    if book.origin.trim().is_empty() {
+        return Err(AppError::BadRequest("missing origin".to_string()));
+    }
+    if book.book_url.trim().is_empty() {
+        return Err(AppError::BadRequest("bookUrl required".to_string()));
+    }
+    Ok(())
+}
+
+/// 旧数据时间单位归一：历史服务端曾把 durChapterTime 写成秒，读入统一为毫秒。
+fn normalize_book_times(book: &mut Book) {
+    if let Some(t) = book.dur_chapter_time {
+        if t > 0 && t < 1_000_000_000_000 {
+            book.dur_chapter_time = Some(t * 1000);
+        }
+    }
+}
+
+/// 单本保存时的字段合并：保留空字段；进度字段按 LWW 保护（旧时间戳不得覆盖新进度）。
+fn merge_book_on_save(exist: &Book, incoming: &mut Book) {
+    let incoming_time = incoming.dur_chapter_time;
+    let existing_time = exist.dur_chapter_time;
+
+    if incoming.dur_chapter_index.is_none() {
+        incoming.dur_chapter_index = exist.dur_chapter_index;
+    }
+    if incoming.dur_chapter_title.is_none() {
+        incoming.dur_chapter_title = exist.dur_chapter_title.clone();
+    }
+    if incoming.dur_chapter_time.is_none() {
+        incoming.dur_chapter_time = exist.dur_chapter_time;
+    }
+    if incoming.dur_chapter_pos.is_none() {
+        incoming.dur_chapter_pos = exist.dur_chapter_pos;
+    }
+    if incoming.total_chapter_num.is_none() {
+        incoming.total_chapter_num = exist.total_chapter_num;
+    }
+    if incoming.last_check_time.is_none() {
+        incoming.last_check_time = exist.last_check_time;
+    }
+    if incoming.group.is_none() {
+        incoming.group = exist.group;
+    }
+    if incoming.progress_client_id.is_none() {
+        incoming.progress_client_id = exist.progress_client_id.clone();
+    }
+
+    // 进度 LWW：传入的旧进度快照不得把服务端更新的进度盖回去。
+    if let (Some(in_t), Some(ex_t)) = (incoming_time, existing_time) {
+        if in_t < ex_t {
+            incoming.dur_chapter_index = exist.dur_chapter_index;
+            incoming.dur_chapter_pos = exist.dur_chapter_pos;
+            incoming.dur_chapter_time = Some(ex_t);
+            incoming.dur_chapter_title = exist.dur_chapter_title.clone();
+            incoming.progress_client_id = exist.progress_client_id.clone();
+        }
+    }
+}
+
+fn progress_payload(book: &Book) -> ProgressPayload {
+    ProgressPayload {
+        dur_chapter_index: book.dur_chapter_index,
+        dur_chapter_pos: book.dur_chapter_pos,
+        dur_chapter_time: book.dur_chapter_time,
+        dur_chapter_title: book.dur_chapter_title.clone(),
+        progress_client_id: book.progress_client_id.clone(),
+    }
+}
+
+/// 字段级进度 LWW：
+/// - incoming > existing：接受；
+/// - incoming == existing：按 clientId 字典序大者胜（确定性 tie-break），同客户端重复提交幂等接受；
+/// - incoming < existing：忽略（stale_progress）。
+fn apply_progress_lww(book: &mut Book, update: &ProgressUpdate, now: i64) -> (bool, &'static str) {
+    let existing_time = book.dur_chapter_time.unwrap_or(0);
+    let raw = update.client_updated_at.unwrap_or(now);
+    let incoming_time = if raw <= 0 {
+        now
+    } else {
+        raw.min(now.saturating_add(PROGRESS_MAX_FUTURE_SKEW_MS))
+    };
+    let accepted = if incoming_time > existing_time {
+        true
+    } else if incoming_time == existing_time {
+        match (&book.progress_client_id, &update.client_id) {
+            (Some(existing), Some(incoming)) => incoming.as_str() >= existing.as_str(),
+            (None, _) => true,
+            (Some(_), None) => false,
+        }
+    } else {
+        false
+    };
+    if !accepted {
+        return (false, "stale_progress");
+    }
+    book.dur_chapter_index = Some(update.index);
+    if let Some(pos) = update.position {
+        book.dur_chapter_pos = Some(pos);
+    }
+    book.dur_chapter_time = Some(incoming_time);
+    if let Some(title) = &update.chapter_title {
+        if !title.is_empty() {
+            book.dur_chapter_title = Some(title.clone());
+        }
+    }
+    if let Some(total) = update.total_chapter_num {
+        book.total_chapter_num = Some(total);
+    }
+    if let Some(latest) = &update.latest_chapter_title {
+        if !latest.is_empty() {
+            book.latest_chapter_title = Some(latest.clone());
+        }
+    }
+    book.progress_client_id = update.client_id.clone();
+    book.updated_at = Some(now);
+    (true, "updated")
+}
+
+fn conflict_err(shelf: &BookshelfStore) -> AppError {
+    AppError::Conflict {
+        message: "BOOKSHELF_CONFLICT".to_string(),
+        data: serde_json::to_value(shelf.to_meta()).unwrap_or(serde_json::Value::Null),
+    }
+}
+
+async fn atomic_write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), AppError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("invalid bookshelf path")))?;
+    fs::create_dir_all(parent)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("bookshelf.json");
+    let tmp = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        file_name,
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let data = serde_json::to_vec(value).map_err(|e| AppError::BadRequest(e.to_string()))?;
+    let write_result: Result<(), std::io::Error> = async {
+        let mut file = fs::File::create(&tmp).await?;
+        file.write_all(&data).await?;
+        file.flush().await?;
+        file.sync_all().await?;
+        Ok(())
+    }
+    .await;
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp).await;
+        return Err(AppError::Internal(err.into()));
+    }
+    if let Err(err) = fs::rename(&tmp, path).await {
+        let _ = fs::remove_file(&tmp).await;
+        return Err(AppError::Internal(err.into()));
+    }
+    Ok(())
+}
+
 fn recover_bookshelf_entries(data: &str) -> Option<Vec<Book>> {
     let mut recovered = Vec::new();
     let mut seen = HashSet::new();
@@ -2137,8 +2676,14 @@ fn recover_bookshelf_entries(data: &str) -> Option<Vec<Book>> {
                     }
                 }
             }
-            serde_json::Value::Object(_) => {
-                if let Ok(book) = serde_json::from_value::<Book>(value) {
+            serde_json::Value::Object(ref map) => {
+                if let Some(serde_json::Value::Array(items)) = map.get("books") {
+                    for entry in items.clone() {
+                        if let Ok(book) = serde_json::from_value::<Book>(entry) {
+                            push_recovered_book(&mut recovered, &mut seen, book);
+                        }
+                    }
+                } else if let Ok(book) = serde_json::from_value::<Book>(value) {
                     push_recovered_book(&mut recovered, &mut seen, book);
                 }
             }
@@ -2590,5 +3135,435 @@ mod tests {
         assert!(dir.join(format!("{}.png", md5_hex("https://example.com/a.png"))).exists());
         assert!(!dir.join(format!("{}.svg", md5_hex("https://example.com/b.svg"))).exists());
         let _ = tokio::fs::remove_dir_all(&storage_dir).await;
+    }
+}
+
+#[cfg(test)]
+mod bookshelf_sync_tests {
+    use super::*;
+    use crate::crawler::http_client::HttpClient;
+    use crate::parser::rule_engine::RuleEngine;
+    use crate::storage::cache::file_cache::FileCache;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn make_service(tag: &str) -> (BookService, PathBuf) {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "xread-shelf-sync-{}-{}-{}",
+            tag,
+            std::process::id(),
+            n
+        ));
+        let service = BookService::new(
+            HttpClient::new(1, None).unwrap(),
+            RuleEngine::new().unwrap(),
+            FileCache::new(dir.join("cache")),
+            dir.to_str().unwrap(),
+        );
+        (service, dir)
+    }
+
+    fn book(name: &str, url: &str) -> Book {
+        Book {
+            name: name.to_string(),
+            author: "作者".to_string(),
+            book_url: url.to_string(),
+            origin: "https://source.example".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_save_book_does_not_lose_books() {
+        let (service, dir) = make_service("concurrent-save");
+        let user_ns = "u1";
+        let mut handles = Vec::new();
+        for i in 0..32 {
+            let svc = service.clone();
+            handles.push(tokio::spawn(async move {
+                let url = format!("http://s/book/{}", i);
+                svc.save_book(user_ns, book(&format!("书{}", i), &url))
+                    .await
+                    .unwrap();
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        let meta = service.get_bookshelf_meta(user_ns).await.unwrap();
+        assert_eq!(meta.books.len(), 32, "并发保存不得丢书");
+        assert_eq!(meta.revision, 32, "每本书一次结构写，revision 应为 32");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn progress_lww_ignores_stale_and_accepts_newer() {
+        let (service, dir) = make_service("progress-lww");
+        let user_ns = "u1";
+        let url = "http://s/book/1";
+        service.save_book(user_ns, book("书1", url)).await.unwrap();
+        let rev_before = service.get_bookshelf_revision(user_ns).await.unwrap();
+
+        let base = crate::util::time::now_ms();
+        let newer = ProgressUpdate {
+            index: 15,
+            position: Some(4200),
+            client_updated_at: Some(base + 1000),
+            client_id: Some("device-b".to_string()),
+            ..Default::default()
+        };
+        let r1 = service.apply_progress(user_ns, url, newer).await.unwrap();
+        assert!(r1.accepted);
+        assert_eq!(r1.reason, "updated");
+        assert_eq!(r1.progress.dur_chapter_index, Some(15));
+
+        // 迟到的旧进度（时间戳更小）必须被忽略
+        let stale = ProgressUpdate {
+            index: 3,
+            position: Some(100),
+            client_updated_at: Some(base + 500),
+            client_id: Some("device-a".to_string()),
+            ..Default::default()
+        };
+        let r2 = service.apply_progress(user_ns, url, stale).await.unwrap();
+        assert!(!r2.accepted);
+        assert_eq!(r2.reason, "stale_progress");
+        assert_eq!(r2.progress.dur_chapter_index, Some(15));
+        assert_eq!(r2.progress.dur_chapter_pos, Some(4200));
+
+        // 进度写入不递增 revision
+        let rev_after = service.get_bookshelf_revision(user_ns).await.unwrap();
+        assert_eq!(rev_before, rev_after);
+
+        // 同时间戳按 clientId 字典序决胜，且重复提交幂等
+        let same_time_small = ProgressUpdate {
+            index: 16,
+            client_updated_at: Some(base + 1000),
+            client_id: Some("device-a".to_string()),
+            ..Default::default()
+        };
+        let r3 = service
+            .apply_progress(user_ns, url, same_time_small)
+            .await
+            .unwrap();
+        assert!(!r3.accepted, "同时间戳 clientId 较小者不应覆盖");
+        let same_time_big = ProgressUpdate {
+            index: 16,
+            client_updated_at: Some(base + 1000),
+            client_id: Some("device-z".to_string()),
+            ..Default::default()
+        };
+        let r4 = service
+            .apply_progress(user_ns, url, same_time_big.clone())
+            .await
+            .unwrap();
+        assert!(r4.accepted);
+        assert_eq!(r4.progress.dur_chapter_index, Some(16));
+        let r5 = service
+            .apply_progress(user_ns, url, same_time_big)
+            .await
+            .unwrap();
+        assert!(r5.accepted, "同客户端重复提交应幂等接受");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn save_book_stale_snapshot_cannot_regress_progress() {
+        let (service, dir) = make_service("savebook-lww");
+        let user_ns = "u1";
+        let url = "http://s/book/1";
+        service.save_book(user_ns, book("书1", url)).await.unwrap();
+        let base = crate::util::time::now_ms();
+        let newer = ProgressUpdate {
+            index: 20,
+            position: Some(999),
+            client_updated_at: Some(base + 1000),
+            client_id: Some("device-b".to_string()),
+            ..Default::default()
+        };
+        service.apply_progress(user_ns, url, newer).await.unwrap();
+
+        // 一个带着旧进度快照的元数据保存（例如封面补全）不得把进度盖回去
+        let mut stale_book = book("书1", url);
+        stale_book.intro = Some("新简介".to_string());
+        stale_book.dur_chapter_index = Some(1);
+        stale_book.dur_chapter_time = Some(base - 100_000);
+        let saved = service.save_book(user_ns, stale_book).await.unwrap();
+        assert_eq!(saved.dur_chapter_index, Some(20), "旧进度快照不应覆盖新进度");
+        assert_eq!(saved.dur_chapter_time, Some(base + 1000));
+        assert_eq!(saved.intro.as_deref(), Some("新简介"));
+
+        let shelf = service.get_bookshelf(user_ns).await.unwrap();
+        assert_eq!(shelf[0].dur_chapter_index, Some(20));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn save_books_requires_matching_revision() {
+        let (service, dir) = make_service("conditional");
+        let user_ns = "u1";
+        service.save_book(user_ns, book("A", "http://s/a")).await.unwrap();
+        let rev = service.get_bookshelf_revision(user_ns).await.unwrap();
+        assert_eq!(rev, 1);
+
+        let err = service
+            .save_books_expected(user_ns, vec![book("B", "http://s/b")], rev - 1)
+            .await
+            .unwrap_err();
+        match err {
+            AppError::Conflict { message, data } => {
+                assert_eq!(message, "BOOKSHELF_CONFLICT");
+                assert_eq!(data["revision"], 1);
+                assert!(data["books"].as_array().unwrap().len() == 1);
+            }
+            other => panic!("expected conflict, got {:?}", other),
+        }
+
+        let (saved, new_rev) = service
+            .save_books_expected(user_ns, vec![book("B", "http://s/b")], rev)
+            .await
+            .unwrap();
+        assert_eq!(new_rev, 2);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            service.get_bookshelf(user_ns).await.unwrap()[0].name,
+            "B"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn batch_upsert_prepends_in_order_and_merge_keeps_existing() {
+        let (service, dir) = make_service("batch");
+        let user_ns = "u1";
+        service.save_book(user_ns, book("A", "http://s/a")).await.unwrap();
+        let rev = service.get_bookshelf_revision(user_ns).await.unwrap();
+
+        let outcome = service
+            .batch_save_books(
+                user_ns,
+                BatchBooksMode::Upsert,
+                vec![book("C", "http://s/c"), book("B", "http://s/b")],
+                Some(rev),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.added, 2);
+        assert_eq!(outcome.updated, 0);
+        let names: Vec<String> = outcome.books.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(names, vec!["C", "B", "A"], "新书按传入顺序置顶，旧书保留");
+
+        let rev2 = outcome.revision;
+        // merge：传入 A 的更新 + 新书 D，不删除现有 C/B
+        let mut a = book("A", "http://s/a");
+        a.intro = Some("更新".to_string());
+        let outcome2 = service
+            .batch_save_books(
+                user_ns,
+                BatchBooksMode::Merge,
+                vec![a, book("D", "http://s/d")],
+                Some(rev2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome2.updated, 1);
+        assert_eq!(outcome2.added, 1);
+        let names2: Vec<String> = outcome2.books.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(names2, vec!["D", "C", "B", "A"]);
+        assert_eq!(outcome2.books[3].intro.as_deref(), Some("更新"));
+
+        // replace：只保留传入的书
+        let replaced = service
+            .batch_save_books(
+                user_ns,
+                BatchBooksMode::Replace,
+                vec![book("X", "http://s/x")],
+                Some(outcome2.revision),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replaced.removed, 4);
+        assert_eq!(replaced.books.len(), 1);
+        assert_eq!(replaced.books[0].name, "X");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn reorder_books_keeps_unlisted_at_end() {
+        let (service, dir) = make_service("order");
+        let user_ns = "u1";
+        for n in ["A", "B", "C"] {
+            service
+                .save_book(user_ns, book(n, &format!("http://s/{}", n)))
+                .await
+                .unwrap();
+        }
+        // 当前顺序 C, B, A；把 A 提到最前，C 第二；未列出的 B 顺延
+        let rev = service.get_bookshelf_revision(user_ns).await.unwrap();
+        let meta = service
+            .reorder_books(
+                user_ns,
+                &["http://s/A".to_string(), "http://s/C".to_string()],
+                Some(rev),
+            )
+            .await
+            .unwrap();
+        let names: Vec<String> = meta.books.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(names, vec!["A", "C", "B"]);
+        assert_eq!(meta.revision, rev + 1);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_array_file_migrates_with_backup_and_ms_normalization() {
+        let (service, dir) = make_service("migrate");
+        let user_ns = "u1";
+        let shelf_path = dir.join("data").join(user_ns).join("bookshelf.json");
+        tokio::fs::create_dir_all(shelf_path.parent().unwrap())
+            .await
+            .unwrap();
+        let mut legacy = book("旧书", "http://s/old");
+        legacy.dur_chapter_index = Some(7);
+        legacy.dur_chapter_time = Some(1_700_000_000); // 秒级旧数据
+        tokio::fs::write(&shelf_path, serde_json::to_vec(&vec![legacy]).unwrap())
+            .await
+            .unwrap();
+
+        let meta = service.get_bookshelf_meta(user_ns).await.unwrap();
+        assert_eq!(meta.revision, 1);
+        assert_eq!(meta.books.len(), 1);
+        assert_eq!(meta.books[0].dur_chapter_time, Some(1_700_000_000_000));
+        let bak = shelf_path.with_extension("json.bak");
+        assert!(bak.exists(), "旧格式首次读取应保留 .bak 备份");
+
+        // 任意写操作后落盘为 v2 结构
+        service
+            .apply_progress(
+                user_ns,
+                "http://s/old",
+                ProgressUpdate {
+                    index: 8,
+                    client_updated_at: Some(1_800_000_000_000),
+                    client_id: Some("d".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let raw = tokio::fs::read_to_string(&shelf_path).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["version"], 2);
+        assert_eq!(parsed["revision"], 1, "进度写入不改 revision");
+        assert_eq!(parsed["books"][0]["durChapterIndex"], 8);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_write_and_read_always_sees_valid_json() {
+        let (service, dir) = make_service("atomic");
+        let user_ns = "u1";
+        service.save_book(user_ns, book("种子", "http://s/seed")).await.unwrap();
+        let shelf_path = dir.join("data").join(user_ns).join("bookshelf.json");
+        let writer = {
+            let svc = service.clone();
+            tokio::spawn(async move {
+                for i in 0..60 {
+                    let _ = svc
+                        .save_book("u1", book(&format!("书{}", i), &format!("http://s/{}", i)))
+                        .await;
+                }
+            })
+        };
+        let reader = tokio::spawn(async move {
+            for _ in 0..200 {
+                let raw = tokio::fs::read_to_string(&shelf_path).await.unwrap();
+                let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                assert!(parsed["books"].is_array(), "任何时刻读到的都是完整 JSON");
+            }
+        });
+        writer.await.unwrap();
+        reader.await.unwrap();
+        let meta = service.get_bookshelf_meta(user_ns).await.unwrap();
+        assert_eq!(meta.books.len(), 61);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn future_client_timestamp_is_clamped() {
+        let (service, dir) = make_service("clamp");
+        let user_ns = "u1";
+        let url = "http://s/time";
+        service.save_book(user_ns, book("书", url)).await.unwrap();
+        let now = crate::util::time::now_ms();
+        let result = service
+            .apply_progress(
+                user_ns,
+                url,
+                ProgressUpdate {
+                    index: 1,
+                    client_updated_at: Some(now + 24 * 3600 * 1000),
+                    client_id: Some("skew".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(result.accepted);
+        let stored = result.progress.dur_chapter_time.unwrap();
+        assert!(stored <= crate::util::time::now_ms() + 5 * 60_000 + 1000);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn batch_progress_uses_single_lock_and_reports_results() {
+        let (service, dir) = make_service("progress-batch");
+        let user_ns = "u1";
+        service.save_book(user_ns, book("A", "http://s/a")).await.unwrap();
+        service.save_book(user_ns, book("B", "http://s/b")).await.unwrap();
+        let outcome = service
+            .apply_progress_batch(
+                user_ns,
+                Some("device-x".to_string()),
+                vec![
+                    (
+                        "http://s/a".to_string(),
+                        ProgressUpdate {
+                            index: 5,
+                            client_updated_at: Some(crate::util::time::now_ms() + 1000),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "http://s/missing".to_string(),
+                        ProgressUpdate {
+                            index: 1,
+                            client_updated_at: Some(crate::util::time::now_ms() + 1000),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "http://s/a".to_string(),
+                        ProgressUpdate {
+                            index: 9,
+                            client_updated_at: Some(crate::util::time::now_ms() - 100_000),
+                            ..Default::default()
+                        },
+                    ),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.results.len(), 3);
+        assert!(outcome.results[0].accepted);
+        assert_eq!(outcome.results[1].reason, "book_not_found");
+        assert!(!outcome.results[2].accepted);
+        assert_eq!(outcome.results[2].reason, "stale_progress");
+        let shelf = service.get_bookshelf(user_ns).await.unwrap();
+        let a = shelf.iter().find(|b| b.name == "A").unwrap();
+        assert_eq!(a.dur_chapter_index, Some(5));
+        assert_eq!(a.progress_client_id.as_deref(), Some("device-x"));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
