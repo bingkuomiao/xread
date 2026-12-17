@@ -245,22 +245,110 @@ pub fn parse_m3u8_duration(text: &str) -> f64 {
     total
 }
 
-/// 若 m3u8 是 master playlist，返回第一个子 playlist 的绝对 URL；否则返回 None。
-pub fn first_variant_url(master: &str, base: &url::Url) -> Option<String> {
-    let mut lines = master.lines().peekable();
-    while let Some(line) = lines.next() {
-        if line.trim().starts_with("#EXT-X-STREAM-INF") {
-            // 下一条非注释行是子 playlist 地址
-            while let Some(next) = lines.next() {
-                let t = next.trim();
-                if t.is_empty() || t.starts_with('#') {
-                    continue;
-                }
-                return base.join(t).ok().map(|u| u.to_string());
+/// 解析 `#EXT-X-STREAM-INF` 后的属性列表（逗号分隔的 `KEY=VALUE`，值可带引号且引号内可含逗号）。
+fn parse_stream_inf_attrs(rest: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut parts: Vec<String> = Vec::new();
+    for ch in rest.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                cur.push(ch);
             }
+            ',' if !in_quotes => {
+                parts.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(ch),
         }
     }
-    None
+    if !cur.trim().is_empty() {
+        parts.push(cur);
+    }
+    for part in parts {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_uppercase();
+        let val = v.trim().trim_matches('"').to_string();
+        if !key.is_empty() && !val.is_empty() {
+            out.push((key, val));
+        }
+    }
+    out
+}
+
+struct VariantCandidate {
+    url: String,
+    /// 排序键：(是否带分辨率, 高度, 宽度, 码率)
+    key: (u8, u64, u64, u64),
+}
+
+/// 从 master playlist 中选出**最高清晰度**的子 playlist 绝对 URL。
+///
+/// 规则：
+/// 1. 解析所有 `#EXT-X-STREAM-INF` 的 `RESOLUTION=WxH` 与 `BANDWIDTH`（缺失时用
+///    `AVERAGE-BANDWIDTH` 兜底）；
+/// 2. 带 `RESOLUTION` 的优先，按 高度 → 宽度 → 码率 排序；
+/// 3. 都没有 `RESOLUTION` 时按码率选最大；
+/// 4. 属性完全缺失时退化为取第一个条目（保持旧行为）。
+pub fn select_variant_url(master: &str, base: &url::Url) -> Option<String> {
+    let mut candidates: Vec<VariantCandidate> = Vec::new();
+    let mut lines = master.lines();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("#EXT-X-STREAM-INF") else {
+            continue;
+        };
+        let rest = rest.trim_start_matches(':').trim();
+        let attrs = parse_stream_inf_attrs(rest);
+        let attrs = attrs
+            .into_iter()
+            .map(|(k, v)| (k.trim_start_matches(':').to_string(), v))
+            .collect::<Vec<_>>();
+        let bandwidth = attrs
+            .iter()
+            .find(|(k, _)| k == "BANDWIDTH")
+            .or_else(|| attrs.iter().find(|(k, _)| k == "AVERAGE-BANDWIDTH"))
+            .and_then(|(_, v)| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let (mut width, mut height) = (0u64, 0u64);
+        if let Some((_, res)) = attrs.iter().find(|(k, _)| k == "RESOLUTION") {
+            if let Some((w, h)) = res.to_ascii_lowercase().split_once('x') {
+                width = w.trim().parse::<u64>().unwrap_or(0);
+                height = h.trim().parse::<u64>().unwrap_or(0);
+            }
+        }
+        // 下一条非注释、非空行是子 playlist 地址
+        let Some(uri) = lines
+            .by_ref()
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+        else {
+            break;
+        };
+        let Ok(url) = base.join(uri) else {
+            continue;
+        };
+        let has_res = if height > 0 || width > 0 { 1u8 } else { 0u8 };
+        candidates.push(VariantCandidate {
+            url: url.to_string(),
+            key: (has_res, height, width, bandwidth),
+        });
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    // 全部无分辨率、无码率信息时稳定取第一个；否则取 key 最大的
+    let all_empty = candidates.iter().all(|c| c.key == (0, 0, 0, 0));
+    if all_empty {
+        return candidates.into_iter().next().map(|c| c.url);
+    }
+    candidates
+        .into_iter()
+        .max_by_key(|c| c.key)
+        .map(|c| c.url)
 }
 
 #[cfg(test)]
@@ -281,12 +369,51 @@ mod tests {
     }
 
     #[test]
-    fn first_variant_resolves_relative() {
+    fn select_variant_resolves_relative() {
         let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n720p/index.m3u8\n";
         let base = url::Url::parse("https://example.com/v/master.m3u8").unwrap();
         assert_eq!(
-            first_variant_url(master, &base).as_deref(),
+            select_variant_url(master, &base).as_deref(),
             Some("https://example.com/v/720p/index.m3u8")
+        );
+    }
+
+    #[test]
+    fn select_variant_picks_highest_resolution_regardless_of_order() {
+        let master = "#EXTM3U\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS=\"avc1.4d401e,mp4a.40.2\"\n\
+            low/index.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f,mp4a.40.2\"\n\
+            mid/index.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=5200000,RESOLUTION=1920x1080,CODECS=\"avc1.640028,mp4a.40.2\"\n\
+            high/index.m3u8\n";
+        let base = url::Url::parse("https://example.com/v/master.m3u8").unwrap();
+        assert_eq!(
+            select_variant_url(master, &base).as_deref(),
+            Some("https://example.com/v/high/index.m3u8")
+        );
+    }
+
+    #[test]
+    fn select_variant_prefers_resolution_then_bandwidth() {
+        // 无 RESOLUTION：按码率选最大
+        let no_res = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000\na.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=3000000\nb.m3u8\n";
+        let base = url::Url::parse("https://example.com/v/master.m3u8").unwrap();
+        assert_eq!(
+            select_variant_url(no_res, &base).as_deref(),
+            Some("https://example.com/v/b.m3u8")
+        );
+        // 带分辨率优先于无分辨率的高码率条目
+        let mixed = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=9000\na.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\nb.m3u8\n";
+        assert_eq!(
+            select_variant_url(mixed, &base).as_deref(),
+            Some("https://example.com/v/b.m3u8")
+        );
+        // 属性全缺：退化为第一个
+        let plain = "#EXTM3U\n#EXT-X-STREAM-INF:PROGRAM-ID=1\nfirst.m3u8\n#EXT-X-STREAM-INF:PROGRAM-ID=1\nsecond.m3u8\n";
+        assert_eq!(
+            select_variant_url(plain, &base).as_deref(),
+            Some("https://example.com/v/first.m3u8")
         );
     }
 

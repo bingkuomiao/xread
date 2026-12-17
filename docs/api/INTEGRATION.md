@@ -251,7 +251,7 @@ Authorization: Bearer <token>
 | `/reader3/aiProxy` / `aiProxyImage` | POST | AI 文本/图片代理 |
 | `/reader3/getAiModelConfig` / `saveAiModelConfig` | GET/POST | AI 模型配置 |
 | `/reader3/getAiBookMemory` / `saveAiBookMemory` / `deleteAiBookMemory` | GET/POST | AI 书摘记忆 |
-| `/reader3/convertVideoToMp4` | POST | 视频转码（m3u8 下载） |
+| `/reader3/convertVideoToMp4` | POST | 视频转码（m3u8 下载）；master playlist 自动按最高清晰度（`RESOLUTION` 高度优先，其次宽度、`BANDWIDTH`）选取子列表 |
 | `/reader3/convertVideoProgress` / `convertVideoResult` / `convertVideoCancel` | GET/POST | 转码进度/结果/取消 |
 | `/reader3/videoDownloadStatus` | GET | 下载状态 |
 | `/reader3/getVersionUpdate` | GET | 检查新版本 |

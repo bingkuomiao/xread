@@ -32,7 +32,7 @@ use crate::api::{auth::AuthContext, AppState};
 use crate::error::error::{ApiResponse, AppError};
 use crate::service::hls_prefetch::{prefetch_hls, DEFAULT_CONCURRENCY};
 use crate::service::video_download_task::{
-    first_variant_url, parse_m3u8_duration, task_table, TaskStatus,
+    parse_m3u8_duration, select_variant_url, task_table, TaskStatus,
 };
 
 /// 单个转码任务的最长时长（防卡死）。
@@ -201,19 +201,22 @@ async fn resolve_owner(state: &AppState, auth: &AuthContext) -> Result<String, A
         .map_err(|_| AppError::BadRequest("NEED_LOGIN".to_string()))
 }
 
-/// 拉取并解析 m3u8 总时长（秒）。master playlist 跟随到第一个子列表。
-/// 失败返回 0.0（前端退化为不确定进度，不影响下载本身）。
-async fn probe_total_duration(
+/// 拉取 m3u8 并返回 `(实际下载地址, 总时长秒)`。
+/// - master playlist：按最高清晰度（`RESOLUTION` 高度优先，其次 `BANDWIDTH`）选出子列表，
+///   返回子列表地址及其 EXTINF 时长之和；
+/// - 媒体列表：直接返回原地址与时长；
+/// - 任何失败都返回 `(原地址, 0.0)`，前端退化为不确定进度，不影响下载本身。
+async fn probe_playlist(
     url: &Url,
     referer: Option<&str>,
     ua: Option<&str>,
-) -> f64 {
+) -> (String, f64) {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()
     {
         Ok(c) => c,
-        Err(_) => return 0.0,
+        Err(_) => return (url.to_string(), 0.0),
     };
     let mut req = client.get(url.as_str());
     if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
@@ -225,28 +228,32 @@ async fn probe_total_duration(
     let text = match req.send().await {
         Ok(resp) => match resp.text().await {
             Ok(t) => t,
-            Err(_) => return 0.0,
+            Err(_) => return (url.to_string(), 0.0),
         },
-        Err(_) => return 0.0,
+        Err(_) => return (url.to_string(), 0.0),
     };
-    // master playlist：跟随到第一个子列表再取时长
-    if let Some(variant) = first_variant_url(&text, url) {
-        if let Ok(vu) = Url::parse(&variant) {
-            let mut req2 = client.get(vu.as_str());
-            if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
-                req2 = req2.header("Referer", r);
-            }
-            if let Some(u) = ua.filter(|s| !s.trim().is_empty()) {
-                req2 = req2.header("User-Agent", u);
-            }
-            if let Ok(resp) = req2.send().await {
-                if let Ok(t2) = resp.text().await {
-                    return parse_m3u8_duration(&t2);
+    // master playlist：跟随到最高清晰度子列表再取时长
+    if text.contains("#EXT-X-STREAM-INF") {
+        if let Some(variant) = select_variant_url(&text, url) {
+            if let Ok(vu) = Url::parse(&variant) {
+                let mut req2 = client.get(vu.as_str());
+                if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
+                    req2 = req2.header("Referer", r);
                 }
+                if let Some(u) = ua.filter(|s| !s.trim().is_empty()) {
+                    req2 = req2.header("User-Agent", u);
+                }
+                if let Ok(resp) = req2.send().await {
+                    if let Ok(t2) = resp.text().await {
+                        return (variant, parse_m3u8_duration(&t2));
+                    }
+                }
+                return (variant, 0.0);
             }
         }
     }
-    parse_m3u8_duration(&text)
+    let duration = parse_m3u8_duration(&text);
+    (url.to_string(), duration)
 }
 
 /// 把一段进度（0-100）映射到整体进度的 `[lo, hi]` 区间。
@@ -629,14 +636,14 @@ pub async fn convert_video_to_mp4(
                     Some((local_playlist, duration)) => (local_playlist, duration, (70u8, 99u8)),
                     None => {
                         // 预取不可用（结构不支持 / 网络错误）：回退成 ffmpeg 直连远程 m3u8，
-                        // 与改造前的行为完全一致，不会让原本能下的源变成失败。
-                        let duration = probe_total_duration(
+                        // 与改造前的行为一致；master 仍先解析为最高清晰度子列表再交给 ffmpeg。
+                        let (resolved, duration) = probe_playlist(
                             &url,
                             req_owned.referer.as_deref(),
                             req_owned.user_agent.as_deref(),
                         )
                         .await;
-                        (url.to_string(), duration, (0u8, 99u8))
+                        (resolved, duration, (0u8, 99u8))
                     }
                 }
             } else {
