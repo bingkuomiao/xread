@@ -219,10 +219,21 @@ async fn fetch_text(ctx: &FetchCtx<'_>, url: &Url) -> Result<String, PrefetchErr
         .map_err(|e| PrefetchError::Fetch(e.to_string()))
 }
 
-/// 从 master playlist 里取最高清晰度的子 playlist 地址（无属性信息时退回第一个）。
-fn best_variant(master: &str, base: &Url) -> Option<Url> {
-    crate::service::video_download_task::select_variant_url(master, base)
-        .and_then(|u| Url::parse(&u).ok())
+/// 从 master playlist 里取第一个清晰度的子 playlist 地址。
+fn first_variant(master: &str, base: &Url) -> Option<Url> {
+    let mut lines = master.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line.trim().starts_with("#EXT-X-STREAM-INF") {
+            for next in lines.by_ref() {
+                let t = next.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    continue;
+                }
+                return base.join(t).ok();
+            }
+        }
+    }
+    None
 }
 
 /// 并行下载全部分片并生成可直接喂给 ffmpeg 的本地 playlist。
@@ -253,10 +264,10 @@ pub async fn prefetch_hls(
         user_agent: user_agent.map(|s| s.to_string()),
     };
 
-    // 1) 拉 playlist 文本；master 则跟随到最高清晰度
+    // 1) 拉 playlist 文本；master 则跟随到第一个清晰度
     let master_text = fetch_text(&ctx, playlist_url).await?;
     let (media_text, media_base) = if master_text.contains("#EXT-X-STREAM-INF") {
-        let variant = best_variant(&master_text, playlist_url)
+        let variant = first_variant(&master_text, playlist_url)
             .ok_or_else(|| PrefetchError::Unsupported("master 中没有清晰度条目".to_string()))?;
         let text = fetch_text(&ctx, &variant).await?;
         (text, variant)
@@ -444,11 +455,9 @@ mod tests {
     }
 
     #[test]
-    fn best_variant_picks_highest_stream() {
-        let master = "#EXTM3U\n\
-            #EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=640x360\nlow/index.m3u8\n\
-            #EXT-X-STREAM-INF:BANDWIDTH=9000,RESOLUTION=1920x1080\nhigh/index.m3u8\n";
-        let u = best_variant(master, &base()).unwrap();
-        assert_eq!(u.as_str(), "https://cdn.example.com/video/ep1/high/index.m3u8");
+    fn first_variant_picks_first_stream() {
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nlow/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=9000\nhigh/index.m3u8\n";
+        let u = first_variant(master, &base()).unwrap();
+        assert_eq!(u.as_str(), "https://cdn.example.com/video/ep1/low/index.m3u8");
     }
 }
