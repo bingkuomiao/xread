@@ -123,6 +123,7 @@ import type Hls from 'hls.js'
 import { buildAuthHeaderValues } from '../../utils/secureAccess'
 import { buildVideoFileName } from '../../utils/localBook'
 import { isLandscapeViewport, shouldAutoFullscreenOnRotate } from '../../utils/videoOrientation'
+import { buildVodHlsConfig } from '../../utils/hlsConfig'
 import {
   getDownloadSession,
   rememberDownloadSession,
@@ -556,9 +557,11 @@ let pendingDownloadFileName = 'video.mp4'
 function startPolling() {
   if (!downloadTaskId) return
   if (downloadPollTimer !== null) return
+  // 本地回环请求开销极小：500ms 轮询把「转换完成 → 自动开始保存」的感知延迟
+  // 从最多 1s 压到最多 0.5s。
   downloadPollTimer = window.setInterval(() => {
     void pollDownloadProgress()
-  }, 1000)
+  }, 500)
 }
 
 /** 轮询一次任务进度；done 时保存结果，failed/cancelled 时提示并停止。 */
@@ -1025,10 +1028,7 @@ async function initPlayer() {
         const Hls = HlsCtorLocal!
         if (Hls.isSupported()) {
           destroyHls()
-          const hls = new Hls({
-            enableWorker: true,
-            lowLatencyMode: false,
-          })
+          const hls = new Hls(buildVodHlsConfig())
           hlsInstance = hls
           hls.loadSource(url)
           hls.attachMedia(video)

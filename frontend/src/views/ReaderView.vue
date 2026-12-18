@@ -383,6 +383,7 @@ import { parseLrc, type LrcLine } from '../utils/lrcParser'
 import { readMediaProgress, writeMediaProgress, createMediaProgressThrottle } from '../utils/mediaProgress'
 import { createReaderProgressAutoSaveScheduler, createReaderProgressExitSaver } from '../utils/readerProgressAutoSave'
 import { BoundedCache, imageLoadingAttrs } from '../utils/readerPerformance'
+import { buildVodHlsConfig } from '../utils/hlsConfig'
 import type { Book } from '../types'
 
 import ReaderMobileControls from '../components/reader/ReaderMobileControls.vue'
@@ -941,10 +942,7 @@ async function setupHlsIfNeeded() {
   const Hls = await loadHlsCtor()
   if (token !== hlsSetupToken) return
   if (Hls.isSupported()) {
-    const hls = new Hls({
-      enableWorker: true,
-      lowLatencyMode: false,
-    })
+    const hls = new Hls(buildVodHlsConfig())
     hlsInstance = hls
     hls.loadSource(playUrl)
     hls.attachMedia(videoEl)

@@ -511,6 +511,7 @@ async fn prefetch_stage(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .connect_timeout(Duration::from_secs(10))
+        .tcp_nodelay(true)
         .pool_max_idle_per_host(DEFAULT_CONCURRENCY * 2)
         .build()
         .ok()?;
@@ -779,8 +780,12 @@ pub async fn convert_video_result(
             .await
             .map_err(|e| AppError::Internal(anyhow::anyhow!("定位转换结果失败: {}", e)))?;
     }
-    // take 限长：Range 请求只发这一段；整文件请求 start=0、len=total
-    let stream = ReaderStream::new(tokio::io::AsyncReadExt::take(file, content_len));
+    // take 限长：Range 请求只发这一段；整文件请求 start=0、len=total。
+    // 默认 4KB 分块在手机 WebView 回传大文件时系统调用过于频繁，提到 256KB。
+    let stream = ReaderStream::with_capacity(
+        tokio::io::AsyncReadExt::take(file, content_len),
+        256 * 1024,
+    );
     let body = Body::from_stream(stream);
 
     let mut resp = Response::new(body);

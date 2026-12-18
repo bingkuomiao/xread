@@ -5,7 +5,7 @@
 //! 每个分片即使只要 80~150ms，串行也要两三分钟，而这部分耗时几乎与文件大小无关，
 //! 全是网络往返的延迟。
 //!
-//! 这里在交给 ffmpeg 之前，先把分片**并发**下载到本地临时目录（默认 8 路），
+//! 这里在交给 ffmpeg 之前，先把分片**并发**下载到本地临时目录（默认 12 路），
 //! 再把 playlist 改写成指向本地文件，让 ffmpeg 只做 `-c copy` 重封装：
 //! - 下载阶段耗时约降到 1/8（瓶颈从「往返次数」变成「带宽」）；
 //! - ffmpeg 读本地文件，不再受源站限速/抖动影响；
@@ -21,10 +21,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use url::Url;
 
-/// 默认并发路数。再高对源站压力大、收益递减（多数 CDN 单 IP 限速）。
-pub const DEFAULT_CONCURRENCY: usize = 8;
+/// 默认并发路数。多数 CDN 单 IP 有速率限制，12 路在延迟较高的源站上仍能明显
+/// 缩短分片总耗时，又不至于一上来就触发 429/403。
+pub const DEFAULT_CONCURRENCY: usize = 12;
 /// 单个分片的下载尝试次数（含首次）。
-const SEGMENT_ATTEMPTS: usize = 3;
+const SEGMENT_ATTEMPTS: usize = 4;
 
 #[derive(Debug)]
 pub enum PrefetchError {
@@ -312,12 +313,14 @@ pub async fn prefetch_hls(
                             }
                             Err(e) => {
                                 last_err = e.to_string();
-                                if attempt + 1 < SEGMENT_ATTEMPTS {
-                                    tokio::time::sleep(std::time::Duration::from_millis(
-                                        200 * (attempt as u64 + 1),
-                                    ))
-                                    .await;
-                                }
+                        if attempt + 1 < SEGMENT_ATTEMPTS {
+                            // 指数退避 250 / 500 / 1000ms：瞬时抖动时给源站恢复时间，
+                            // 也避免单分片失败把整个任务打回「ffmpeg 串行直连」慢路径。
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                250 * (1u64 << attempt),
+                            ))
+                            .await;
+                        }
                             }
                         }
                     }
@@ -349,7 +352,7 @@ pub async fn prefetch_hls(
 
 /// 单个分片：流式写盘，避免整段读进内存。
 async fn download_segment(ctx: &FetchCtx<'_>, url: &Url, path: &Path) -> Result<(), PrefetchError> {
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncWriteExt, BufWriter};
 
     let resp = ctx
         .request(url)
@@ -362,17 +365,21 @@ async fn download_segment(ctx: &FetchCtx<'_>, url: &Url, path: &Path) -> Result<
             resp.status().as_u16()
         )));
     }
-    let mut file = tokio::fs::File::create(path)
+    let file = tokio::fs::File::create(path)
         .await
         .map_err(|e| PrefetchError::Io(e.to_string()))?;
+    // 网络分片通常按 8~64KB 小块到达；加 256KB 缓冲减少小写入次数。
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| PrefetchError::Fetch(e.to_string()))?;
-        file.write_all(&chunk)
+        writer
+            .write_all(&chunk)
             .await
             .map_err(|e| PrefetchError::Io(e.to_string()))?;
     }
-    file.flush()
+    writer
+        .flush()
         .await
         .map_err(|e| PrefetchError::Io(e.to_string()))?;
     Ok(())
